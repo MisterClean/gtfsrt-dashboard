@@ -344,6 +344,10 @@ export interface Feed {
   date_max: string;
   total_records: number;
   total_bytes: number;
+  /** An explicit schedule mapping supplied by a public committed archive. */
+  schedule_url?: string | null;
+  provider?: string;
+  terms?: string;
 }
 
 export interface ArchiveInfo { id: string; label: string; website?: string; signInUrl?: string }

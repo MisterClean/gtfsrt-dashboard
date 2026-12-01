@@ -1,5 +1,6 @@
 <script lang="ts">
   import {app, type View} from '../lib/state.svelte';
+  import {ALMANAC_ARCHIVE_ID} from '../engine/archives';
 
   const items: {view: View; label: string; icon: string}[] = [
     {view: 'overview', label: 'Overview', icon: 'M3 16.5V10m4.7 6.5V4m4.6 12.5V8m4.7 8.5v-5'},
@@ -23,6 +24,9 @@
         </button>
       </li>
     {/each}
+    {#if app.sources.some(source => source.id === ALMANAC_ARCHIVE_ID && !source.signInUrl)}
+      <li><a href="./archive/">Archive downloads</a></li>
+    {/if}
   </ul>
   <div class="prefs">
     <div class="seg" role="group" aria-label="Units">
@@ -48,12 +52,13 @@
     justify-content: space-between; gap: 16px; padding: 14px 8px 16px; border-right: 1px solid var(--rule); overflow-y: auto;
   }
   ul { list-style: none; display: grid; gap: 1px; }
-  li button {
+  li :is(button, a) {
     width: 100%; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 4px 8px; border: 0; border-radius: 4px;
     background: none; color: var(--muted); font-size: 13.5px; font-weight: 500; text-align: left;
     transition: background-color 120ms ease-out, color 120ms ease-out;
   }
-  li button:hover { background: var(--surface); color: var(--ink); }
+  li a { text-decoration: none; }
+  li :is(button, a):hover { background: var(--surface); color: var(--ink); }
   li button.active { background: var(--surface); color: var(--ink); font-weight: 650; }
   li button.active svg { color: var(--copper); }
   .prefs { display: grid; gap: 8px; padding: 0 8px; justify-items: start; }
@@ -62,7 +67,7 @@
   @media (max-width: 860px) {
     .rail { top: 0; z-index: 25; flex-direction: row; align-items: center; justify-content: flex-start; height: auto; background: var(--paper); border-right: 0; border-bottom: 1px solid var(--rule); padding: 4px var(--gutter); overflow-x: auto; }
     ul { display: flex; gap: 2px; }
-    li button { white-space: nowrap; padding: 4px 8px; }
+    li :is(button, a) { white-space: nowrap; padding: 4px 8px; }
     li button svg { display: none; }
     /* Units and theme sit at the end of the scrolling row. */
     .prefs { display: flex; flex: none; align-items: center; padding: 0; }

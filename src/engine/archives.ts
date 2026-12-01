@@ -16,6 +16,7 @@ export interface FeedArchive {
   position(utcDate: string): Promise<ArchiveObject | null>;
   /** Resolve gtfsrt.io-compatible static tables, when this source publishes them. */
   schedule: ResolveObject | null;
+  scheduleUrl?: string;
   timezone?: string;
 }
 
@@ -28,6 +29,8 @@ export interface ArchiveSource {
 const SOURCE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const FEED_KEY = /^[A-Za-z0-9_-]{1,2048}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
+export const ALMANAC_ARCHIVE_ID = 'gtfsrt-archive';
+export const REALTIME_TABLES = ['vehicle_positions', 'trip_updates', 'service_alerts'] as const;
 
 /** The original archive retains its existing IndexedDB keys. */
 export function scopedFeedKey({sourceId, feedKey}: FeedRef) {
@@ -113,20 +116,24 @@ function record(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
-function isPositionFeed(feed: unknown): feed is Feed {
-  return record(feed) && feed.feed_type === 'vehicle_positions' &&
+function isFeed(feed: unknown): feed is Feed {
+  return record(feed) && REALTIME_TABLES.some(table => feed.feed_type === table) &&
     typeof feed.base64url === 'string' && FEED_KEY.test(feed.base64url) &&
     isIsoDate(feed.date_min) && isIsoDate(feed.date_max) && feed.date_min <= feed.date_max;
 }
 
-async function inventory(object: ArchiveObject, label: string) {
+async function inventory(object: ArchiveObject, label: string): Promise<Feed[]> {
   const data = await archiveJson(object, `${label} inventory`, 90_000);
   if (!Array.isArray(data) || data.length > 5000) throw new Error(`${label} has an invalid feed catalog.`);
-  return data.filter(isPositionFeed);
+  return data.filter(isFeed);
 }
 
-function positionPath(utcDate: string, feedKey: string) {
-  return `vehicle_positions/date=${utcDate}/base64url=${feedKey}/data.parquet`;
+async function positions(object: ArchiveObject, label: string) {
+  return (await inventory(object, label)).filter(feed => feed.feed_type === 'vehicle_positions');
+}
+
+function realtimePath(table: string, utcDate: string, feedKey: string) {
+  return `${table}/date=${utcDate}/base64url=${feedKey}/data.parquet`;
 }
 
 function publicArchive(): ArchiveSource {
@@ -134,51 +141,87 @@ function publicArchive(): ArchiveSource {
   const info = {id: DEFAULT_ARCHIVE_ID, label: 'gtfsrt.io', website: 'https://gtfsrt.io/'};
   return {
     info,
-    catalog: () => inventory(object('inventory.json'), info.label),
+    catalog: () => positions(object('inventory.json'), info.label),
     open: feed => ({
       schedule: object,
-      position: async date => object(positionPath(date, feed.base64url)),
+      position: async date => object(realtimePath('vehicle_positions', date, feed.base64url)),
     }),
   };
 }
 
-async function committedPosition(object: ResolveObject, feed: Feed, date: string, signal: AbortSignal) {
+function commitReader(object: ResolveObject, date: string, signal?: AbortSignal) {
+  const reads = new Map<string, Promise<unknown>>();
+  return (agency: string, label: string) => {
+    let reading = reads.get(agency);
+    if (!reading) {
+      reading = readJson(object(`commits/agency=${agency}/date=${date}/manifest.json`), label, signal);
+      reads.set(agency, reading);
+    }
+    return reading;
+  };
+}
+
+async function committedFile(object: ResolveObject, feed: Feed, date: string, read: ReturnType<typeof commitReader>) {
   const agency = feed.agency_id;
   if (typeof agency !== 'string' || !SOURCE_ID.test(agency)) throw new Error('Invalid agency ID in the committed archive.');
+  if (!isIsoDate(date) || !isFeed(feed)) throw new Error('Invalid date or feed in the committed archive.');
+  const partition = realtimePath(feed.feed_type, date, feed.base64url);
   const label = `Archive commit for ${agency} on ${date}`;
-  const manifest = await readJson(object(`commits/agency=${agency}/date=${date}/manifest.json`), label, signal);
+  const manifest = await read(agency, label);
   if (manifest === undefined) return null;
   if (!record(manifest) || manifest.schema_version !== 1 || manifest.agency !== agency || manifest.date !== date ||
       typeof manifest.generation !== 'string' || !SHA256.test(manifest.generation) || !Array.isArray(manifest.files)) {
     throw new Error(`${label} is invalid.`);
   }
-  const canonical = `compat/v1/${positionPath(date, feed.base64url)}`;
+  const canonical = `compat/v1/${partition}`;
   const files = manifest.files.filter(file => record(file) && file.canonical_key === canonical);
   if (!files.length) return null;
   const [file] = files;
-  const path = `generations/${manifest.generation}/${positionPath(date, feed.base64url)}`;
-  if (files.length !== 1 || file.table !== 'vehicle_positions' || file.date !== date || file.path !== `compat/v1/${path}` ||
+  const path = `generations/${manifest.generation}/${partition}`;
+  if (files.length !== 1 || file.table !== feed.feed_type || file.date !== date || file.path !== `compat/v1/${path}` ||
       typeof file.sha256 !== 'string' || !SHA256.test(file.sha256) || typeof file.bytes !== 'number') {
     throw new Error(`${label} has an invalid position object.`);
   }
-  return {...object(path), bytes: enforceObjectSize(file.bytes, label), firstPartition: date === feed.date_min};
+  const rows = typeof file.rows === 'number' && Number.isSafeInteger(file.rows) && file.rows >= 0 ? file.rows : undefined;
+  return {...object(path), bytes: enforceObjectSize(file.bytes, label), firstPartition: date === feed.date_min,
+    ...(rows === undefined ? {} : {rows})};
 }
 
-function committedArchive(baseUrl: string, info: ArchiveInfo, schedules: boolean, timezones: ReadonlyMap<string, string>): ArchiveSource {
-  const object = objectResolver(new URL(`archives/${info.id}/compat/v1/`, baseUrl).href, 'same-origin');
+function archiveResolver(baseUrl: string, id: string, credentials: RequestCredentials) {
+  return objectResolver(new URL(`archives/${id}/compat/v1/`, baseUrl).href, credentials);
+}
+
+export function almanacArchive(baseUrl: string) {
+  const object = archiveResolver(baseUrl, ALMANAC_ARCHIVE_ID, 'omit');
+  return {
+    catalog: () => inventory(object('inventory.json'), 'Transit Almanac archive'),
+    catalogUrl: object('inventory.json').url,
+    files: (feeds: Feed[], date: string, signal?: AbortSignal) => {
+      const read = commitReader(object, date, signal);
+      return Promise.all(feeds.map(async feed => {
+        const file = await committedFile(object, feed, date, read);
+        return file && {...file, table: feed.feed_type};
+      }));
+    },
+  };
+}
+
+function committedArchive(baseUrl: string, info: ArchiveInfo, credentials: RequestCredentials, schedules: boolean, timezones: ReadonlyMap<string, string>): ArchiveSource {
+  const object = archiveResolver(baseUrl, info.id, credentials);
   return {
     info,
-    catalog: () => inventory(object('inventory.json'), info.label),
+    catalog: () => positions(object('inventory.json'), info.label),
     open(feed, signal) {
       // The time zone probe and the subsequent plan must see the same generation.
       const positions = new Map<string, Promise<ArchiveObject | null>>();
       return {
-        schedule: schedules ? object : null,
+        schedule: schedules && feed.schedule_url !== null ? object : null,
+        scheduleUrl: typeof feed.schedule_url === 'string' ? feed.schedule_url : undefined,
         timezone: feed.agency_id ? timezones.get(feed.agency_id) : undefined,
         position(date) {
           let position = positions.get(date);
           if (!position) {
-            position = committedPosition(object, feed, date, signal);
+            position = committedFile(object, feed, date, commitReader(object, date, signal));
             positions.set(date, position);
             void position.catch(() => positions.delete(date));
           }
@@ -212,12 +255,15 @@ export async function loadArchives(baseUrl: string) {
     if (!record(entry) || typeof entry.id !== 'string' || !SOURCE_ID.test(entry.id) || sources.has(entry.id) ||
         typeof entry.label !== 'string' || !entry.label.trim() || entry.label.length > 80 ||
         (entry.schedules !== undefined && typeof entry.schedules !== 'boolean') ||
+        (entry.public !== undefined && typeof entry.public !== 'boolean') ||
+        (entry.public === true && entry.signIn === true) ||
         (entry.signIn !== undefined && typeof entry.signIn !== 'boolean')) {
       throw new Error('Invalid archive entry in archive-sources.json.');
     }
     const info: ArchiveInfo = {id: entry.id, label: entry.label};
     if (entry.signIn) info.signInUrl = new URL(`archives/${entry.id}/sign-in`, baseUrl).href;
-    sources.set(entry.id, committedArchive(baseUrl, info, entry.schedules === true, configuredTimezones(entry.timezones)));
+    sources.set(entry.id, committedArchive(baseUrl, info, entry.public === true ? 'omit' : 'same-origin',
+      entry.schedules === true, configuredTimezones(entry.timezones)));
   }
   return sources;
 }

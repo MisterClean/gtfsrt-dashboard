@@ -7,7 +7,7 @@
 :{$PORT:8080} {
 	root * {$SITE_ROOT:/srv}
 
-	@page path / /index.html
+	@page path / /index.html /archive/ /archive/index.html
 	@versioned path /assets/* /engine/extensions/v2.0.0/wasm_eh/*
 	@wasm path *.wasm
 	@sidecar path *.gz

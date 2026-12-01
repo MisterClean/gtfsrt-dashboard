@@ -8,25 +8,25 @@ The completed `dist/` directory is the release. Visitors download precompiled WA
 
 After a deployment, check that Railway reports `SUCCESS` and that the site loads and analyzes an archive day. The service health check uses `/`.
 
-### Private GTFS-RT archive
+### Transit Almanac archive
 
 Set these variables on the Almanac service. The reader runs in the same Railway
-project and environment. The viewer signs in over HTTPS, and Caddy proxies the
-compatible objects over Railway's private network.
+project and environment with `ARCHIVE_GATEWAY_PUBLIC_POLICY=config/public-archive.json`.
+Caddy serves anonymous HTTPS downloads from the reader's reviewed public
+namespace over Railway's private network.
 
 | Variable | Value |
 | --- | --- |
 | `ALMANAC_ARCHIVES` | `railway` |
 | `GTFSRT_ARCHIVE_GATEWAY` | `${{gtfsrt-archive-reader.RAILWAY_PRIVATE_DOMAIN}}:${{gtfsrt-archive-reader.PORT}}` |
 | `ARCHIVE_GATEWAY_TOKEN` | `${{gtfsrt-archive-reader.ARCHIVE_GATEWAY_TOKEN}}` |
-| `ALMANAC_ARCHIVE_USER` | Viewer username |
-| `ALMANAC_ARCHIVE_PASSWORD_HASH` | Viewer password hashed with `caddy hash-password --algorithm bcrypt` |
 
-This profile serves the source registry in `deploy/archives/railway/` with
-schedule joins enabled. Verify that an unsigned request for the archive
-inventory receives HTTP 403 and the sign-in page sends an HTTP 401 challenge.
-After sign-in, analyze a day and check that a
-ranged `HEAD` and a ranged `GET` on a Parquet object both return HTTP 206.
+This profile serves the archive catalog at `/archive/` and registers its
+agencies alongside gtfsrt.io in the dashboard. Verify that anonymous inventory
+requests succeed, private paths return 404, and both ranged `HEAD` and ranged
+`GET` return 206 on approved Parquet objects. Analyze one service day with a
+published schedule and one GPS-only day. Neither the B2 bucket nor the reader
+needs a public domain. Keep the reader key read-only and limited to `compat/v1/`.
 
 ## Register additional archives
 

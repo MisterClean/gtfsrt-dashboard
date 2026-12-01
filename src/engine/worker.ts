@@ -592,21 +592,25 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
   const choices = new Map<number, ScheduleChoice>();
   if (schedule && scheduleCatalog) {
     run.stage('Looking up this feed in the archive', 0, 0, remaining.length, {phase: 'lookup'});
-    const row = await run.span('feeds.parquet', () => withFile(run, 'feeds.parquet', schedule('feeds.parquet'), async () => {
-      const statement = await run.wait(connection!.prepare(Engine.feedMetadataQuery()));
-      const rows = await run.wait(statement.query(run.feed.base64url));
-      await run.wait(statement.close());
-      return rows.toArray()[0]?.toJSON() ?? {};
-    }));
     let urls: string[] = [];
-    try {
-      const listed: unknown = JSON.parse(row.schedule_urls ? String(row.schedule_urls) : '[]');
-      if (!Array.isArray(listed) || !listed.every(url => typeof url === 'string')) throw new Error('Invalid schedule list.');
-      urls = listed;
-    } catch {
-      notes.push("The archive's list of schedules for this feed couldn't be read.");
+    if (run.archive.scheduleUrl) {
+      urls = [run.archive.scheduleUrl];
+    } else {
+      const row = await run.span('feeds.parquet', () => withFile(run, 'feeds.parquet', schedule('feeds.parquet'), async () => {
+        const statement = await run.wait(connection!.prepare(Engine.feedMetadataQuery()));
+        const rows = await run.wait(statement.query(run.feed.base64url));
+        await run.wait(statement.close());
+        return rows.toArray()[0]?.toJSON() ?? {};
+      }));
+      try {
+        const listed: unknown = JSON.parse(row.schedule_urls ? String(row.schedule_urls) : '[]');
+        if (!Array.isArray(listed) || !listed.every(url => typeof url === 'string')) throw new Error('Invalid schedule list.');
+        urls = listed;
+      } catch {
+        notes.push("The archive's list of schedules for this feed couldn't be read.");
+      }
+      if (!urls.length && row.schedule_url) urls = [String(row.schedule_url)];
     }
-    if (!urls.length && row.schedule_url) urls = [String(row.schedule_url)];
     target.setScheduleCatalogs(JSON.stringify(await run.wait(scheduleCatalog)));
     const urlsJson = JSON.stringify(urls);
     for (const date of remaining) {

@@ -12,6 +12,7 @@ RUN npm ci --ignore-scripts
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY index.html svelte.config.js tsconfig.json vite.config.ts ./
+COPY archive/ archive/
 COPY crates/ crates/
 COPY public/ public/
 COPY scripts/ scripts/

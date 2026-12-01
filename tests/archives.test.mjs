@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {loadArchives, scopedFeedKey} from '../src/engine/archives.ts';
+import {ALMANAC_ARCHIVE_ID, almanacArchive, loadArchives, scopedFeedKey} from '../src/engine/archives.ts';
 import {ARCHIVE, DEFAULT_ARCHIVE_ID} from '../src/engine/contracts.js';
 
 const base = 'https://almanac.example/transit/';
@@ -74,4 +74,38 @@ test('commits distinguish absent positions from denied requests and reject an un
 test('an absent configuration still opens the public archive', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response(null, {status: 404}));
   assert.deepEqual([...(await loadArchives(base)).keys()], [DEFAULT_ARCHIVE_ID]);
+});
+
+test('public downloads use one commit per day and omit browser credentials', async t => {
+  const home = 'https://public-archive.example/';
+  const archive = almanacArchive(home);
+  const trips = {...feed, feed_type: 'trip_updates', base64url: 'dHJpcHM'};
+  const scheduledFeed = {...feed, schedule_url: 'https://agency.example/schedule.zip'};
+  const tripPartition = `trip_updates/date=${date}/base64url=${trips.base64url}/data.parquet`;
+  const tripKey = `generations/${generation}/${tripPartition}`;
+  let commitReads = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.endsWith('archive-sources.json')) {
+      return Response.json([{id: ALMANAC_ARCHIVE_ID, label: 'Almanac', schedules: true, public: true}]);
+    }
+    assert.equal(init.credentials, 'omit');
+    if (url === archive.catalogUrl) return Response.json([scheduledFeed, trips]);
+    assert.match(url, /\/commits\/agency=metro\//);
+    commitReads += 1;
+    return Response.json({...manifest, files: [
+      file,
+      {...file, table: 'trip_updates', path: `compat/v1/${tripKey}`, canonical_key: `compat/v1/${tripPartition}`, rows: 12},
+    ]});
+  });
+  assert.deepEqual(await archive.catalog(), [scheduledFeed, trips]);
+  const files = await archive.files([scheduledFeed, trips], date);
+  assert.equal(commitReads, 1);
+  assert.equal(files[1].rows, 12);
+  assert.equal(files[1].url, home + `archives/${ALMANAC_ARCHIVE_ID}/compat/v1/` + tripKey);
+  const sources = await loadArchives(home);
+  const source = sources.get(ALMANAC_ARCHIVE_ID);
+  assert.deepEqual(await source.catalog(), [scheduledFeed]);
+  const signal = new AbortController().signal;
+  assert.equal(source.open(scheduledFeed, signal).scheduleUrl, scheduledFeed.schedule_url);
+  assert.equal(source.open({...scheduledFeed, schedule_url: null}, signal).schedule, null);
 });

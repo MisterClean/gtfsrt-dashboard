@@ -6,10 +6,21 @@
   import {bytes} from '../lib/format';
   import {addIsoDays, feedId, groupOf, shortDate, STATUS_BADGE, type FeedHealth, type HealthGroup} from '../lib/health';
   import {app, feedLabel} from '../lib/state.svelte';
+  import {engine} from '../engine/client';
   import type {Feed} from '../engine/types';
 
   let open = $state(false);
   let root = $state<HTMLElement>();
+  const otherSources = $derived(app.sources.filter(source => source.id !== app.sourceId && !source.signInUrl));
+  let otherCatalogs = $state.raw<Partial<Record<string, Promise<Feed[]>>>>({});
+
+  function toggle() {
+    open = !open;
+    if (!open) return;
+    otherCatalogs = Object.fromEntries(otherSources.map(source => [
+      source.id, engine.catalog(source.id).then(feeds => feeds.sort((a, b) => feedLabel(a).localeCompare(feedLabel(b)))),
+    ]));
+  }
 
   const healthOf = (feed: Feed): FeedHealth | null => app.health[feed.base64url] ?? null;
   const groups: {key: HealthGroup; title: string}[] = [
@@ -29,6 +40,10 @@
   function choose(feed: Feed) {
     open = false;
     if (feed.base64url !== app.feedKey) app.selectFeed(feed.base64url, null);
+  }
+  function chooseFrom(sourceId: string, feed: Feed) {
+    open = false;
+    void app.selectSource(sourceId, new URLSearchParams({feed: feed.base64url}));
   }
   function outside(event: PointerEvent) {
     if (open && root && !root.contains(event.target as Node)) open = false;
@@ -50,7 +65,7 @@
 <div class="agency" bind:this={root}>
   <button
     class="input trigger" aria-haspopup="dialog" aria-expanded={open} disabled={!app.feeds.length}
-    title={selected ? `Feed id: ${feedId(selected)}` : undefined} onclick={() => (open = !open)}
+    title={selected ? `Feed id: ${feedId(selected)}` : undefined} onclick={toggle}
   >
     <span class="name">{selected ? feedLabel(selected) : 'Loading agencies…'}</span>
     {#if badge(selectedHealth)}<span class="badge {selectedHealth?.status}">{badge(selectedHealth)}</span>{/if}
@@ -58,9 +73,10 @@
   </button>
   {#if open}
     <div class="panel" role="dialog" aria-label="Choose a transit agency">
+      {#if otherSources.length}<h3 class="source-heading">{app.source?.label}</h3>{/if}
       {#each sections as section}
         <section>
-          {#if grouped}<h3>{section.title}</h3>{/if}
+          {#if grouped}<h4>{section.title}</h4>{/if}
           <ul>
             {#each section.feeds as feed (feed.base64url)}
               {@const health = healthOf(feed)}
@@ -77,6 +93,32 @@
             {/each}
           </ul>
         </section>
+      {/each}
+      {#each otherSources as source (source.id)}
+        {@const catalog = otherCatalogs[source.id]}
+        {#if catalog}
+          <section>
+            <h3 class="source-heading">{source.label}</h3>
+            {#await catalog}
+              <p class="catalog-notice fine" role="status">Loading agencies…</p>
+            {:then feeds}
+              {#if feeds.length}
+                <ul>
+                  {#each feeds as feed (feed.base64url)}
+                    <li><button class="row" onclick={() => chooseFrom(source.id, feed)}>
+                      <span class="name">{feedLabel(feed)}</span>
+                      <span class="meta">{meta(feed, null)}</span>
+                    </button></li>
+                  {/each}
+                </ul>
+              {:else}
+                <p class="catalog-notice fine">No agencies are listed.</p>
+              {/if}
+            {:catch}
+              <p class="catalog-notice fine">Couldn’t load agencies. Reopen the picker to retry.</p>
+            {/await}
+          </section>
+        {/if}
       {/each}
       {#if hiddenCount || app.showAllFeeds}
         <label class="all">
@@ -98,7 +140,9 @@
     position: absolute; z-index: 40; top: calc(100% + 6px); left: 0; width: min(420px, 92vw); max-height: min(70vh, 640px); overflow-y: auto;
     background: var(--paper); border: 1px solid var(--rule-strong); border-radius: 6px; box-shadow: var(--shadow-pop); padding: 4px 0 0;
   }
-  h3 { margin: 0; padding: 10px 14px 4px; font: 650 11px/1 var(--font-body); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  h4 { margin: 0; padding: 10px 14px 4px; font: 650 11px/1 var(--font-body); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .source-heading { margin-top: 5px; padding: 8px 14px 4px; border-top: 1px solid var(--rule); }
+  .catalog-notice { padding: 6px 14px; }
   ul { list-style: none; margin: 0; padding: 0 6px; }
   .row {
     width: 100%; display: grid; gap: 1px; padding: 6px 8px; border: 0; border-radius: 4px; background: none; text-align: left; font-size: 13px;

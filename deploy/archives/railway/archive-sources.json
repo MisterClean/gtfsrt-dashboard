@@ -1,9 +1,9 @@
 [
   {
     "id": "gtfsrt-archive",
-    "label": "GTFS-RT Archive (B2)",
+    "label": "Transit Almanac archive",
+    "public": true,
     "schedules": true,
-    "signIn": true,
     "timezones": {
       "akron-metro": "America/New_York",
       "bustang": "America/Denver",
