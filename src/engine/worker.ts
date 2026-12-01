@@ -5,7 +5,7 @@ import * as duckdb from '@duckdb/duckdb-wasm';
 import duckWasm from '@duckdb/duckdb-wasm/dist/duckdb-base.wasm?url';
 import duckWorker from '@duckdb/duckdb-wasm/dist/duckdb-browser-base.worker.js?url';
 import {MAX_SCHEDULE_TABLE_BYTES, enforceObjectSize} from './contracts.js';
-import {archiveJson, fetchArchive, loadArchives, readBlob, scopedFeedKey, type ArchiveObject, type ArchiveSource, type FeedArchive} from './archives';
+import {archiveJson, fetchArchive, loadArchives, rangeValidator, readBlob, scopedFeedKey, verifyArchiveDigest, type ArchiveObject, type ArchiveSource, type FeedArchive} from './archives';
 import {
   clearCache, dayKey, deleteEntry, getEntry, listDays, onCacheProblem, putEntry, scheduleKey,
   type DayEntry, type DayIndexEntry, type EventsEntry, type FeedEntry, type ScheduleEntry,
@@ -243,6 +243,7 @@ async function downloadObject(run: Run, object: ArchiveObject, label: string, si
   for (let start = 0; start < size; start += PREFETCH_CHUNK_BYTES) ranges.push([start, Math.min(size, start + PREFETCH_CHUNK_BYTES) - 1]);
   const parts: Blob[] = new Array(ranges.length);
   let next = 0;
+  const validate = rangeValidator(object, size);
   const worker = async () => {
     while (next < ranges.length && !run.cancelled) {
       const index = next++;
@@ -252,7 +253,7 @@ async function downloadObject(run: Run, object: ArchiveObject, label: string, si
         signal: run.abort.signal,
       }, 90_000);
       if (!response.ok) throw new Error(`Archive ${label} returned HTTP ${response.status} while reading positions.`);
-      if (response.status !== 206) throw new Error(`Archive ${label} does not support byte ranges.`);
+      validate(response, first, last);
       const blob = await readBlob(response, last - first + 1, `Archive ${label}`);
       if (blob.size !== last - first + 1) throw new Error(`The archive returned ${blob.size} bytes for a range of ${last - first + 1}.`);
       parts[index] = blob;
@@ -260,7 +261,9 @@ async function downloadObject(run: Run, object: ArchiveObject, label: string, si
     }
   };
   await Promise.all(Array.from({length: Math.min(PREFETCH_STREAMS, ranges.length)}, worker));
-  return new File(parts, 'data.parquet');
+  const file = new File(parts, 'data.parquet');
+  await verifyArchiveDigest(object, file);
+  return file;
 }
 
 /** Registers a file already held in memory for the length of `use`. */
@@ -518,11 +521,17 @@ function openFeedEngine(cacheKey: string) {
 }
 
 /** Restores a cached day. Returns false when it has to be analysed again. */
-async function restoreDay(run: Run, date: number) {
+async function restoreDay(run: Run, date: number, scheduleChoice?: string | null) {
   const version = Engine.metricVersion();
   const key = dayKey(run.cacheKey, date, version);
   const entry = await run.wait(getEntry<DayEntry>('days', key));
   if (!entry) return false;
+  if (run.archive.committed) {
+    if (!entry.positions?.length || entry.scheduleChoice !== scheduleChoice) return false;
+    const matches = await run.wait(Promise.all(entry.positions.map(async ([date, sha256]) =>
+      ((await run.archive.position(date))?.sha256 ?? null) === sha256)));
+    if (matches.some(match => !match)) return false;
+  }
   try {
     if (!run.engine.hasSchedule(entry.digest)) {
       const schedule = await run.wait(getEntry<ScheduleEntry>('schedules', scheduleKey(run.cacheKey, entry.digest)));
@@ -550,11 +559,11 @@ async function restoreDay(run: Run, date: number) {
  * Saves a finished day, last of all writing the entry that makes it visible, so a
  * partly saved day can never be restored as if it were whole.
  */
-async function saveDay(run: Run, date: number, digest: string, cube: Uint8Array, events: Uint8Array | null, tripMatch: number | null, method: DayMethod) {
+async function saveDay(run: Run, date: number, digest: string, cube: Uint8Array, events: Uint8Array | null, tripMatch: number | null, method: DayMethod, positions?: DayEntry['positions'], scheduleChoice?: string | null) {
   const version = Engine.metricVersion();
   const key = dayKey(run.cacheKey, date, version);
   if (events && !(await run.wait(putEntry('events', key, {events} satisfies EventsEntry)))) return false;
-  if (!(await run.wait(putEntry('days', key, {cube, digest, savedAt: new Date().toISOString(), tripMatch, method} satisfies DayEntry)))) return false;
+  if (!(await run.wait(putEntry('days', key, {cube, digest, savedAt: new Date().toISOString(), tripMatch, method, positions, scheduleChoice} satisfies DayEntry)))) return false;
   return run.wait(putEntry('dayIndex', key, {bytes: cube.byteLength} satisfies DayIndexEntry));
 }
 
@@ -569,9 +578,26 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
   const {dates} = request;
   const target = run.engine;
 
+  const schedule = run.archive.schedule;
+  const loadScheduleCatalog = () => schedule && run.span('schedules.json', () => archiveJson(schedule('schedules.json'), 'Schedule catalog'));
+  const choices = new Map<number, ScheduleChoice>();
+  const chooseSchedules = (urls: string[], days: number[]) => {
+    const urlsJson = JSON.stringify(urls);
+    for (const date of days) {
+      const choice: ScheduleChoice | null = JSON.parse(target.chooseSchedule(urlsJson, date));
+      if (choice) choices.set(date, choice);
+    }
+  };
+  const committedScheduleUrl = run.archive.committed && schedule ? run.archive.scheduleUrl : undefined;
+  let scheduleCatalog = committedScheduleUrl ? loadScheduleCatalog() : null;
+  if (committedScheduleUrl && scheduleCatalog) {
+    target.setScheduleCatalogs(JSON.stringify(await run.wait(scheduleCatalog)));
+    chooseSchedules([committedScheduleUrl], dates);
+  }
+  const committedChoice = (date: number) => committedScheduleUrl ? choices.get(date)?.key ?? null : undefined;
   const remaining: number[] = [];
   for (const date of [...new Set(dates)].sort((a, b) => a - b)) {
-    if (await restoreDay(run, date)) {
+    if (await restoreDay(run, date, committedChoice(date))) {
       result.cached.push(date);
       run.emit({event: 'day', date, cached: true, saved: true, partial: false});
     } else {
@@ -581,16 +607,13 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
   if (!remaining.length) return;
 
   const notes: string[] = [];
-  // The schedule catalog needs no database, so it is fetched while the database starts.
-  const schedule = run.archive.schedule;
-  const scheduleCatalog = schedule && run.span('schedules.json', () => archiveJson(schedule('schedules.json'), 'Schedule catalog'));
+  scheduleCatalog ??= loadScheduleCatalog();
   scheduleCatalog?.catch(() => {});
   run.stage('Starting the local database', 0, 0, remaining.length, {phase: 'database'});
   await run.span('database', () => run.wait(ensureDatabase()));
   result.engineVersion = engineVersion;
 
-  const choices = new Map<number, ScheduleChoice>();
-  if (schedule && scheduleCatalog) {
+  if (schedule && scheduleCatalog && !committedScheduleUrl) {
     run.stage('Looking up this feed in the archive', 0, 0, remaining.length, {phase: 'lookup'});
     let urls: string[] = [];
     if (run.archive.scheduleUrl) {
@@ -612,11 +635,7 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
       if (!urls.length && row.schedule_url) urls = [String(row.schedule_url)];
     }
     target.setScheduleCatalogs(JSON.stringify(await run.wait(scheduleCatalog)));
-    const urlsJson = JSON.stringify(urls);
-    for (const date of remaining) {
-      const choice: ScheduleChoice | null = JSON.parse(target.chooseSchedule(urlsJson, date));
-      if (choice) choices.set(date, choice);
-    }
+    chooseSchedules(urls, remaining);
   }
   // Start fetching the schedule tables now. They arrive while the archive files are read.
   for (const choice of choices.values()) {
@@ -811,7 +830,13 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
           saved = true;
           const digest = useSchedule ? choice!.key : output.digest!;
           if (output.meta) saved = await run.wait(putEntry('schedules', scheduleKey(run.cacheKey, digest), {meta: output.meta} satisfies ScheduleEntry));
-          saved = saved && (await saveDay(run, date, digest, output.cube, output.events ?? null, tripMatch, method));
+          let inputs: DayEntry['positions'];
+          if (run.archive.committed) {
+            const day: {files: PlannedFile[]} = JSON.parse(target.planRead(JSON.stringify([date]), run.feed.date_max));
+            inputs = await run.wait(Promise.all(day.files.map(async ({utc_date}) =>
+              [utc_date, (await run.archive.position(utc_date))?.sha256 ?? null] as [string, string | null])));
+          }
+          saved = saved && (await saveDay(run, date, digest, output.cube, output.events ?? null, tripMatch, method, inputs, committedChoice(date)));
           if (saved) {
             if (output.events) rememberEvents(date);
           }

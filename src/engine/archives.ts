@@ -6,6 +6,8 @@ export interface ArchiveObject {
   credentials: RequestCredentials;
   /** The committed size, when published by the archive. */
   bytes?: number;
+  /** SHA-256 from the immutable position manifest. */
+  sha256?: string;
   /** Coverage before the first observed poll is unknown on the initial partition. */
   firstPartition?: boolean;
 }
@@ -13,6 +15,7 @@ export interface ArchiveObject {
 type ResolveObject = (path: string) => ArchiveObject;
 
 export interface FeedArchive {
+  committed?: true;
   position(utcDate: string): Promise<ArchiveObject | null>;
   /** Resolve gtfsrt.io-compatible static tables, when this source publishes them. */
   schedule: ResolveObject | null;
@@ -62,6 +65,28 @@ function withTimeout(signal: AbortSignal | null | undefined, ms: number) {
     else source.addEventListener('abort', () => merged.abort(source.reason), {once: true});
   }
   return merged.signal;
+}
+
+export function rangeValidator(object: ArchiveObject, size: number) {
+  let etag: string | null | undefined;
+  return (response: Response, first: number, last: number) => {
+    const current = response.headers.get('etag');
+    if (response.status !== 206 || (object.sha256 &&
+        (response.headers.get('content-range') !== `bytes ${first}-${last}/${size}` ||
+         (object.url.startsWith(ALMANAC_R2) && (!current || current.startsWith('W/'))) ||
+         (etag !== undefined && etag !== current)))) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error('The archive returned an invalid or inconsistent byte range.');
+    }
+    etag = current;
+  };
+}
+
+export async function verifyArchiveDigest(object: ArchiveObject, file: Blob) {
+  if (!object.sha256) return;
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+  const digest = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  if (digest !== object.sha256) throw new Error('The archive file failed its SHA-256 check.');
 }
 
 export function readBlob(response: Response, maxBytes: number, label: string) {
@@ -183,7 +208,7 @@ async function committedFile(object: ResolveObject, feed: Feed, date: string, re
     throw new Error(`${label} has an invalid position object.`);
   }
   const rows = typeof file.rows === 'number' && Number.isSafeInteger(file.rows) && file.rows >= 0 ? file.rows : undefined;
-  return {...object(path), bytes: enforceObjectSize(file.bytes, label), firstPartition: date === feed.date_min,
+  return {...object(path), bytes: enforceObjectSize(file.bytes, label), sha256: file.sha256, firstPartition: date === feed.date_min,
     ...(rows === undefined ? {} : {rows})};
 }
 
@@ -216,6 +241,7 @@ function committedArchive(object: ResolveObject, info: ArchiveInfo, schedules: b
       // The time zone probe and the subsequent plan must see the same generation.
       const positions = new Map<string, Promise<ArchiveObject | null>>();
       return {
+        committed: true,
         schedule: schedules && feed.schedule_url !== null ? object : null,
         scheduleUrl: typeof feed.schedule_url === 'string' ? feed.schedule_url : undefined,
         timezone: feed.agency_id ? timezones.get(feed.agency_id) : undefined,
