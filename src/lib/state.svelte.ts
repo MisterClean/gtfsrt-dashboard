@@ -258,7 +258,7 @@ class AppState {
     if (Number.isInteger(hour) && hour >= 0 && hour < 30 && params.has('hour')) this.setMapHour(hour);
     const mode = params.get('mode') as Mode | null;
     if (mode && ['All', 'Bus', 'Rail', 'Ferry', 'Other', 'Unknown'].includes(mode)) this.mode = mode;
-    const dates = decodeDates(params);
+    const dates = decodeDates(params, feed);
     return this.selectFeed(feed.base64url, dates.length ? dates : null, true);
   }
 

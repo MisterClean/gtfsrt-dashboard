@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {ALMANAC_ARCHIVE_ID, almanacArchive, loadArchives, scopedFeedKey} from '../src/engine/archives.ts';
+import {ALMANAC_ARCHIVE_ID, almanacArchive, loadArchives, rangeValidator, scopedFeedKey, verifyArchiveDigest} from '../src/engine/archives.ts';
 import {ARCHIVE, DEFAULT_ARCHIVE_ID} from '../src/engine/contracts.js';
 
 const base = 'https://almanac.example/transit/';
@@ -39,7 +39,7 @@ test('registry resolves public and multiple committed archives with stable cache
   assert.equal(reader.timezone, 'America/Chicago');
   assert.equal(reader.schedule, null);
   const position = await reader.position(date);
-  assert.deepEqual(position, {url: root + key, credentials: 'same-origin', bytes: 100, firstPartition: true});
+  assert.deepEqual(position, {url: root + key, credentials: 'same-origin', bytes: 100, sha256: file.sha256, firstPartition: true});
   assert.equal(await reader.position(date), position);
   assert.equal(commitReads, 1);
   const third = sources.get('third');
@@ -130,7 +130,7 @@ test('the public Almanac mirror serves both archive views with anonymous request
   assert.deepEqual(await source.catalog(), [scheduledFeed]);
   const reader = source.open(scheduledFeed, new AbortController().signal);
   assert.equal(reader.schedule('schedules.json').url, mirror + 'schedules.json');
-  assert.deepEqual(await reader.position(date), {url: mirror + key, credentials: 'omit', bytes: 100, firstPartition: true});
+  assert.deepEqual(await reader.position(date), {url: mirror + key, credentials: 'omit', bytes: 100, sha256: file.sha256, firstPartition: true});
 
   const archive = almanacArchive(base, true);
   assert.deepEqual(await archive.catalog(), [scheduledFeed]);
@@ -140,4 +140,17 @@ test('the public Almanac mirror serves both archive views with anonymous request
     config = [invalid];
     await assert.rejects(loadArchives(base), /Invalid archive entry/);
   }
+});
+
+test('committed reads require the expected range and check the assembled bytes', async () => {
+  const object = {url: 'https://data.transitalmanac.app/compat/v1/table.parquet',
+    credentials: 'omit', sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'};
+  const response = (range, etag) => new Response(null, {status: 206, headers: {'Content-Range': range, ETag: etag}});
+  const validate = rangeValidator(object, 3);
+  validate(response('bytes 0-0/3', '"one"'), 0, 0);
+  assert.throws(() => validate(response('bytes 1-2/3', '"two"'), 1, 2), /inconsistent/);
+  assert.throws(() => validate(response('bytes 0-1/3', '"one"'), 1, 2), /invalid/);
+  validate(response('bytes 1-2/3', '"one"'), 1, 2);
+  await verifyArchiveDigest(object, new Blob(['abc']));
+  await assert.rejects(verifyArchiveDigest(object, new Blob(['xyz'])), /SHA-256/);
 });

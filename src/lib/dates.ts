@@ -26,9 +26,9 @@ export function lastDays(dateMin: string, dateMax: string, type: DayType, count:
   return dates.reverse();
 }
 
-export function rangeDates(from: string, to: string, weekdays?: Set<number>) {
+export function rangeDates(from: string, to: string, weekdays?: Set<number>, limit = Infinity) {
   const dates: number[] = [];
-  for (let cursor = from; cursor <= to; cursor = addDays(cursor, 1)) {
+  for (let cursor = from; cursor <= to && dates.length < limit; cursor = addDays(cursor, 1)) {
     if (!weekdays || weekdays.has(weekdayOf(cursor))) dates.push(dateNumber(cursor));
   }
   return dates;
@@ -47,12 +47,29 @@ export function encodeDates(dates: number[]) {
   return {dates: sorted.map(d => String(d)).join(',')};
 }
 
-export function decodeDates(params: URLSearchParams) {
+const MAX_SHARED_DAYS = 62;
+const validDate = (date: string) => /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+  Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
+
+export function decodeDates(params: URLSearchParams, coverage?: {date_min: string; date_max: string}) {
   const list = params.get('dates');
-  if (list) return list.split(',').map(Number).filter(d => d > 20000101 && d < 21000101);
+  const covered = (date: string) => !coverage || (date >= coverage.date_min && date <= coverage.date_max);
+  if (list) {
+    const dates = new Set<number>();
+    for (const item of list.split(',')) {
+      if (!/^\d{8}$/.test(item)) continue;
+      const date = `${item.slice(0, 4)}-${item.slice(4, 6)}-${item.slice(6)}`;
+      if (!validDate(date) || !covered(date) || Number(item) <= 20000101 || Number(item) >= 21000101) continue;
+      dates.add(Number(item));
+      if (dates.size === MAX_SHARED_DAYS) break;
+    }
+    return [...dates];
+  }
   const from = params.get('from');
   const to = params.get('to');
-  if (!from || !to || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) return [];
+  if (!from || !to || !validDate(from) || !validDate(to) || from > to) return [];
+  const start = coverage && from < coverage.date_min ? coverage.date_min : from;
+  const end = coverage && to > coverage.date_max ? coverage.date_max : to;
   const weekdays = params.get('days') === 'wk' ? new Set([1, 2, 3, 4, 5]) : undefined;
-  return rangeDates(from, to, weekdays).slice(0, 62);
+  return rangeDates(start, end, weekdays, MAX_SHARED_DAYS);
 }
