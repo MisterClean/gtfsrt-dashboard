@@ -1,4 +1,4 @@
-import {ARCHIVE, DEFAULT_ARCHIVE_ID, MAX_METADATA_BYTES, archiveObjectURL, enforceObjectSize} from './contracts.js';
+import {ALMANAC_R2, ARCHIVE, DEFAULT_ARCHIVE_ID, MAX_METADATA_BYTES, archiveObjectURL, enforceObjectSize} from './contracts.js';
 import type {ArchiveInfo, Feed, FeedRef} from './types.ts';
 
 export interface ArchiveObject {
@@ -187,15 +187,17 @@ async function committedFile(object: ResolveObject, feed: Feed, date: string, re
     ...(rows === undefined ? {} : {rows})};
 }
 
-function archiveResolver(baseUrl: string, id: string, credentials: RequestCredentials) {
+function archiveResolver(baseUrl: string, id: string, credentials: RequestCredentials, mirror = false) {
+  if (mirror) return objectResolver(ALMANAC_R2, 'omit');
   return objectResolver(new URL(`archives/${id}/compat/v1/`, baseUrl).href, credentials);
 }
 
-export function almanacArchive(baseUrl: string) {
-  const object = archiveResolver(baseUrl, ALMANAC_ARCHIVE_ID, 'omit');
+export function almanacArchive(baseUrl: string, mirror = false) {
+  const object = archiveResolver(baseUrl, ALMANAC_ARCHIVE_ID, 'omit', mirror);
   return {
     catalog: () => inventory(object('inventory.json'), 'Transit Almanac archive'),
     catalogUrl: object('inventory.json').url,
+    scheduleCatalogUrl: object('schedules.json').url,
     files: (feeds: Feed[], date: string, signal?: AbortSignal) => {
       const read = commitReader(object, date, signal);
       return Promise.all(feeds.map(async feed => {
@@ -206,8 +208,7 @@ export function almanacArchive(baseUrl: string) {
   };
 }
 
-function committedArchive(baseUrl: string, info: ArchiveInfo, credentials: RequestCredentials, schedules: boolean, timezones: ReadonlyMap<string, string>): ArchiveSource {
-  const object = archiveResolver(baseUrl, info.id, credentials);
+function committedArchive(object: ResolveObject, info: ArchiveInfo, schedules: boolean, timezones: ReadonlyMap<string, string>): ArchiveSource {
   return {
     info,
     catalog: () => positions(object('inventory.json'), info.label),
@@ -257,13 +258,14 @@ export async function loadArchives(baseUrl: string) {
         (entry.schedules !== undefined && typeof entry.schedules !== 'boolean') ||
         (entry.public !== undefined && typeof entry.public !== 'boolean') ||
         (entry.public === true && entry.signIn === true) ||
+        (entry.delivery !== undefined && (entry.delivery !== 'r2' || entry.id !== ALMANAC_ARCHIVE_ID || entry.public !== true)) ||
         (entry.signIn !== undefined && typeof entry.signIn !== 'boolean')) {
       throw new Error('Invalid archive entry in archive-sources.json.');
     }
-    const info: ArchiveInfo = {id: entry.id, label: entry.label};
+    const info: ArchiveInfo = {id: entry.id, label: entry.label, delivery: entry.delivery === 'r2' ? 'r2' : undefined};
     if (entry.signIn) info.signInUrl = new URL(`archives/${entry.id}/sign-in`, baseUrl).href;
-    sources.set(entry.id, committedArchive(baseUrl, info, entry.public === true ? 'omit' : 'same-origin',
-      entry.schedules === true, configuredTimezones(entry.timezones)));
+    const object = archiveResolver(baseUrl, info.id, entry.public === true ? 'omit' : 'same-origin', info.delivery === 'r2');
+    sources.set(entry.id, committedArchive(object, info, entry.schedules === true, configuredTimezones(entry.timezones)));
   }
   return sources;
 }

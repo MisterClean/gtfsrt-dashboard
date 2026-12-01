@@ -1,11 +1,11 @@
 <script lang="ts">
   import {onMount} from 'svelte';
-  import {ALMANAC_ARCHIVE_ID, almanacArchive} from '../engine/archives';
+  import {ALMANAC_ARCHIVE_ID, almanacArchive, loadArchives} from '../engine/archives';
   import type {Feed} from '../engine/types';
   import {bytes, plural} from '../lib/format';
 
   const home = new URL('../', location.href);
-  const archive = almanacArchive(home.href);
+  let archive = $state.raw(almanacArchive(home.href));
   const labels = {
     vehicle_positions: 'Vehicle positions',
     trip_updates: 'Trip updates',
@@ -42,6 +42,8 @@
   async function loadCatalog() {
     catalogState = 'loading';
     try {
+      const source = (await loadArchives(home.href)).get(ALMANAC_ARCHIVE_ID);
+      archive = almanacArchive(home.href, source?.info.delivery === 'r2');
       const groups = new Map<string, Agency>();
       for (const feed of await archive.catalog()) {
         if (!feed.agency_id || !feed.agency_name) continue;
@@ -113,7 +115,7 @@
     <p class="lede">Download daily vehicle positions, trip updates, and service alerts as Parquet. Files are organized by UTC date.</p>
     <div class="links">
       <a href={archive.catalogUrl}>JSON inventory</a>
-      <a href="../archives/gtfsrt-archive/compat/v1/schedules.json">Schedule catalog</a>
+      <a href={archive.scheduleCatalogUrl}>Schedule catalog</a>
     </div>
   </section>
 

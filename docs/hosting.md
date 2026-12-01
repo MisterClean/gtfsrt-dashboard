@@ -12,8 +12,10 @@ After a deployment, check that Railway reports `SUCCESS` and that the site loads
 
 Set these variables on the Almanac service. The reader runs in the same Railway
 project and environment with `ARCHIVE_GATEWAY_PUBLIC_POLICY=config/public-archive.json`.
-Caddy serves anonymous HTTPS downloads from the reader's reviewed public
-namespace over Railway's private network.
+Caddy exposes the reader's approved namespace over HTTPS for the Cloudflare
+sync and existing direct links. The archive page and city picker use the
+public Cloudflare R2 mirror at `https://data.transitalmanac.app/compat/v1/`
+in this profile.
 
 | Variable | Value |
 | --- | --- |
@@ -21,12 +23,12 @@ namespace over Railway's private network.
 | `GTFSRT_ARCHIVE_GATEWAY` | `${{gtfsrt-archive-reader.RAILWAY_PRIVATE_DOMAIN}}:${{gtfsrt-archive-reader.PORT}}` |
 | `ARCHIVE_GATEWAY_TOKEN` | `${{gtfsrt-archive-reader.ARCHIVE_GATEWAY_TOKEN}}` |
 
-This profile serves the archive catalog at `/archive/` and registers its
-agencies alongside gtfsrt.io in the dashboard. Verify that anonymous inventory
-requests succeed, private paths return 404, and both ranged `HEAD` and ranged
-`GET` return 206 on approved Parquet objects. Analyze one service day with a
-published schedule and one GPS-only day. Neither the B2 bucket nor the reader
-needs a public domain. Keep the reader key read-only and limited to `compat/v1/`.
+The public catalog at `/archive/` and the city picker share the archive's
+`delivery: "r2"` setting. The external URL is fixed to the approved site and
+loaded anonymously. Verify that the R2 inventory succeeds, unapproved objects
+are absent, and Parquet GET requests return 206 for byte ranges. Analyze a
+service day with a published schedule. Keep the B2 bucket and reader private,
+with the reader key scoped to read access under `compat/v1/`.
 
 ## Register additional archives
 
@@ -84,7 +86,7 @@ The current B2 archive stores original GTFS ZIPs. For schedule-based reports, pu
        add_header X-Frame-Options "DENY" always;
        add_header Referrer-Policy "no-referrer" always;
        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
-       add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://storage.googleapis.com/parquet.gtfsrt.io/ https://tiles.openfreemap.org; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'" always;
+       add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://storage.googleapis.com/parquet.gtfsrt.io/ https://tiles.openfreemap.org https://data.transitalmanac.app/compat/v1/; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'" always;
        add_header Cache-Control "public, no-cache, no-transform" always;
    }
    ```

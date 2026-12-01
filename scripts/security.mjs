@@ -7,7 +7,7 @@ export const contentSecurityPolicy = [
   "style-src 'self'",
   "font-src 'self'",
   "img-src 'self' data: blob:",
-  "connect-src 'self' https://storage.googleapis.com/parquet.gtfsrt.io/ https://tiles.openfreemap.org",
+  "connect-src 'self' https://storage.googleapis.com/parquet.gtfsrt.io/ https://tiles.openfreemap.org https://data.transitalmanac.app/compat/v1/",
   "worker-src 'self' blob:",
   "base-uri 'none'",
   "form-action 'none'",

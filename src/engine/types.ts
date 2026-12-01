@@ -350,7 +350,7 @@ export interface Feed {
   terms?: string;
 }
 
-export interface ArchiveInfo { id: string; label: string; website?: string; signInUrl?: string }
+export interface ArchiveInfo { id: string; label: string; website?: string; signInUrl?: string; delivery?: 'r2' }
 
 export interface FeedRef { sourceId: string; feedKey: string }
 
