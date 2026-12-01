@@ -11,6 +11,8 @@
 	@versioned path /assets/* /engine/extensions/v2.0.0/wasm_eh/*
 	@wasm path *.wasm
 	@sidecar path *.gz
+	@archiveObjects path /archives/gtfsrt-archive/compat/v1/*
+	@localFiles not path /archives/gtfsrt-archive/compat/v1/*
 
 	route {
 		header {
@@ -18,7 +20,11 @@
 			Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		}
 		header -Server
-		header Cache-Control "no-store, no-transform"
+		header @localFiles Cache-Control "no-store, no-transform"
+		header @archiveObjects {
+			Cache-Control "no-store, no-transform"
+			match status 4xx 5xx
+		}
 		respond @sidecar 404
 		header @page {
 			Cache-Control "public, max-age=0, s-maxage=60, must-revalidate, no-transform"
