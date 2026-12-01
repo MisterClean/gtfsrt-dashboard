@@ -1,4 +1,5 @@
 import {defineConfig} from 'vite';
+import {resolve} from 'node:path';
 import {svelte} from '@sveltejs/vite-plugin-svelte';
 import {contentSecurityPolicy, securityHeaders} from './scripts/security.mjs';
 
@@ -8,6 +9,10 @@ export default defineConfig({
   plugins: [svelte()],
   worker: {format: 'es'},
   build: {
+    rollupOptions: {input: {
+      almanac: resolve(import.meta.dirname, 'index.html'),
+      archive: resolve(import.meta.dirname, 'archive/index.html'),
+    }},
     target: 'es2022',
     assetsInlineLimit: 0,
     chunkSizeWarningLimit: 4000,

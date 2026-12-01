@@ -344,7 +344,15 @@ export interface Feed {
   date_max: string;
   total_records: number;
   total_bytes: number;
+  /** An explicit schedule mapping supplied by a public committed archive. */
+  schedule_url?: string | null;
+  provider?: string;
+  terms?: string;
 }
+
+export interface ArchiveInfo { id: string; label: string; website?: string; signInUrl?: string }
+
+export interface FeedRef { sourceId: string; feedKey: string }
 
 export interface Selection {
   dates: number[];
@@ -354,17 +362,15 @@ export interface Selection {
   periods: { am: [number, number]; mid: [number, number]; pm: [number, number] };
 }
 
-export interface AnalyzeRequest {
+export interface AnalyzeRequest extends FeedRef {
   /** Tags this run's events, so nothing from an earlier run can be mistaken for it. */
   run: number;
-  feedKey: string;
   dates: number[];
-  dateMax: string;
 }
 
 export interface ReadRecord {
   date: string;
-  url: string;
+  url: string | null;
   bytes: number;
   status: 'read' | 'missing';
   rows: number;

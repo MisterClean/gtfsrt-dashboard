@@ -1,0 +1,24 @@
+handle /archive-sources.json {
+	root * {$CADDY_CONFIG_DIR:/etc/caddy}/archives/railway
+	file_server
+}
+
+handle_path /archives/gtfsrt-archive/* {
+	route {
+		@objects path /compat/v1/*
+		handle @objects {
+			rewrite * /public{uri}
+			reverse_proxy {$GTFSRT_ARCHIVE_GATEWAY} {
+				header_up Authorization "Bearer {env.ARCHIVE_GATEWAY_TOKEN}"
+				header_up -Cookie
+				header_down -WWW-Authenticate
+				transport http {
+					dial_timeout 3s
+					response_header_timeout 35s
+					read_timeout 45s
+				}
+			}
+		}
+		respond 404
+	}
+}
