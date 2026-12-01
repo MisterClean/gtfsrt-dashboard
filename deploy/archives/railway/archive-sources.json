@@ -3,6 +3,7 @@
     "id": "gtfsrt-archive",
     "label": "Transit Almanac archive",
     "public": true,
+    "delivery": "r2",
     "schedules": true,
     "timezones": {
       "akron-metro": "America/New_York",

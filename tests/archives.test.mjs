@@ -109,3 +109,35 @@ test('public downloads use one commit per day and omit browser credentials', asy
   assert.equal(source.open(scheduledFeed, signal).scheduleUrl, scheduledFeed.schedule_url);
   assert.equal(source.open({...scheduledFeed, schedule_url: null}, signal).schedule, null);
 });
+
+test('the public Almanac mirror serves both archive views with anonymous requests', async t => {
+  const mirror = 'https://data.transitalmanac.app/compat/v1/';
+  const entry = {id: ALMANAC_ARCHIVE_ID, label: 'Almanac', schedules: true, public: true, delivery: 'r2'};
+  const scheduledFeed = {...feed, schedule_url: 'https://agency.example/schedule.zip'};
+  let config = [entry];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === base + 'archive-sources.json') return Response.json(config);
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    if (url === mirror + 'inventory.json') return Response.json([scheduledFeed]);
+    assert.equal(url, mirror + 'commits/agency=metro/date=' + date + '/manifest.json');
+    return Response.json(manifest);
+  });
+
+  const sources = await loadArchives(base);
+  assert.deepEqual([...sources.keys()], [DEFAULT_ARCHIVE_ID, ALMANAC_ARCHIVE_ID]);
+  const source = sources.get(ALMANAC_ARCHIVE_ID);
+  assert.deepEqual(await source.catalog(), [scheduledFeed]);
+  const reader = source.open(scheduledFeed, new AbortController().signal);
+  assert.equal(reader.schedule('schedules.json').url, mirror + 'schedules.json');
+  assert.deepEqual(await reader.position(date), {url: mirror + key, credentials: 'omit', bytes: 100, firstPartition: true});
+
+  const archive = almanacArchive(base, true);
+  assert.deepEqual(await archive.catalog(), [scheduledFeed]);
+  assert.equal(archive.scheduleCatalogUrl, mirror + 'schedules.json');
+  assert.equal((await archive.files([scheduledFeed], date))[0].url, mirror + key);
+  for (const invalid of [{...entry, id: 'other'}, {...entry, public: false}, {...entry, delivery: 'https://other.example/'}]) {
+    config = [invalid];
+    await assert.rejects(loadArchives(base), /Invalid archive entry/);
+  }
+});
