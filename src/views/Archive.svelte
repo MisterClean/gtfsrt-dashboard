@@ -123,7 +123,7 @@
 
 <a class="skip" href="#main">Skip to archive</a>
 <header class="masthead">
-  <div class="frame">
+  <div class="archive-frame">
     <a class="brand" href="../"><img src="../favicon.svg" width="30" height="30" alt="" />Transit Almanac</a>
     <nav aria-label="Archive sections">
       <a href="#files">File finder</a><a href="#direct-access">Code examples</a>
@@ -131,7 +131,7 @@
   </div>
 </header>
 
-<main id="main" class="frame">
+<main id="main" class="archive-frame">
   <section class="intro" aria-labelledby="archive-title">
     <div>
       <h1 id="archive-title">GTFS-Realtime <span>archive</span></h1>
@@ -199,7 +199,7 @@
 
     <section class="browser" id="web-app" aria-labelledby="browser-title">
       <h2 id="browser-title">Explore in your browser</h2>
-      <ol>
+      <ol class="steps">
         <li>Open the app to try <strong>{browserSample.name}</strong>, or choose another agency under <strong>Transit Almanac archive</strong>.</li>
         <li>Pick a <strong>local service day</strong> and select <strong>Analyze</strong>. Evening service can cross midnight UTC, so the app may read two daily files.</li>
         <li>Open <strong>Speed map</strong> to see where vehicles slowed. <strong>Data &amp; methods</strong> shows coverage and which schedule matched.</li>
@@ -214,13 +214,16 @@
   <section class="publication" aria-labelledby="publication-title">
     <div>
       <h2 id="publication-title">How the archive is built</h2>
-      <p>The collector preserves the original protobuf responses in private Backblaze B2 storage. After a UTC day closes, a nightly job builds Parquet files grouped by feed and fetch date.</p>
-      <p>The Almanac app and the download links both read from the public Cloudflare R2 mirror. It copies approved feeds and checks each file’s SHA-256 checksum before publishing the day’s manifest and inventory.</p>
-      <p>Repeated observations stay in the files. A vehicle can appear at many polls, a trip update can contain several stop predictions, and an alert can apply to several routes or stops.</p>
+      <ol class="steps">
+        <li>Collect updates from transit agency feeds every 30 seconds.</li>
+        <li>Group each feed’s observations by UTC day.</li>
+        <li>Publish daily Parquet files for download and analysis in Transit Almanac.</li>
+      </ol>
+      <p><a class="text-action" href="https://github.com/MisterClean/gtfsrt-archive">Archiver source on GitHub</a> <span class="repo-access">(private repository)</span></p>
     </div>
     <div class="providers">
       <h3>Data providers and reuse terms</h3>
-      <p>Each agency sets the terms for its data. The inventory lists the publisher and date range for each feed.</p>
+      <p>The inventory lists the publisher and date range for each feed.</p>
       {#if agencies.length}
         <ul>
           {#each agencies as item (item.id)}
@@ -240,14 +243,13 @@
 </main>
 
 <style>
-  .frame { width: min(100% - clamp(36px, 8vw, 112px), 1120px); margin-inline: auto; }
   .masthead { border-bottom: 1px solid var(--rule-strong); }
-  .masthead .frame, .brand, nav, .actions, .file-actions { display: flex; align-items: center; }
-  .masthead .frame { justify-content: space-between; gap: 12px 24px; min-height: 64px; padding-block: 10px; }
+  .masthead .archive-frame, .brand, nav, .actions, .file-actions { display: flex; align-items: center; }
+  .masthead .archive-frame { justify-content: space-between; gap: 12px 24px; min-height: 64px; padding-block: 10px; }
   .brand { gap: 10px; color: var(--ink); font: 800 1.5rem/1 var(--font-display); text-transform: uppercase; text-decoration: none; }
   nav { gap: clamp(12px, 2.4vw, 34px); }
   nav a { padding-block: 8px; font-size: .9rem; font-weight: 550; }
-  main { font-size: 1rem; line-height: 1.55; padding-bottom: 64px; }
+  main { font-size: 1rem; line-height: 1.55; }
   .intro, .ways, .publication { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: clamp(36px, 6vw, 96px); }
   .intro { align-items: center; padding-block: clamp(36px, 5vw, 72px); }
   h1 { font-size: clamp(3.5rem, 5.8vw, 5.4rem); line-height: .97; letter-spacing: -.015em; }
@@ -275,10 +277,11 @@
   .downloads strong, .providers strong { font-weight: 600; }
   .file-actions { gap: 14px; font-size: .875rem; }
   .file-actions a { padding-block: 7px; }
-  .browser ol { margin: 14px 0 0 1.4em; }
-  .browser li { padding-left: 3px; }
-  .browser li + li { margin-top: 7px; }
-  .browser li::marker { color: var(--muted); font-weight: 650; font-variant-numeric: tabular-nums; }
+  .steps { margin: 14px 0 0 1.4em; }
+  .steps li { padding-left: 3px; }
+  .steps li + li { margin-top: 7px; }
+  .steps li::marker { color: var(--muted); font-weight: 650; font-variant-numeric: tabular-nums; }
+  .repo-access { color: var(--muted); font-size: .875rem; }
   .browser-note { margin-block: 14px 8px; color: var(--muted); font-size: .9375rem; }
   .browser > a { font-size: .9375rem; }
   .publication { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); }
@@ -298,7 +301,7 @@
     .browser { padding-top: 24px; border-top: 1px solid var(--rule); }
   }
   @media (max-width: 450px) {
-    .masthead .frame { flex-wrap: wrap; gap: 4px 16px; }
+    .masthead .archive-frame { flex-wrap: wrap; gap: 4px 16px; }
     .brand { font-size: 1.22rem; gap: 5px; }
     .brand img { width: 24px; height: 24px; }
     nav { gap: 12px; }

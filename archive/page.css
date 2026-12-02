@@ -1,0 +1,29 @@
+.archive-frame {
+  width: min(100% - clamp(36px, 8vw, 112px), 1120px);
+  margin-inline: auto;
+}
+
+.archive-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px 32px;
+  padding-block: 20px 32px;
+  border-top: 1px solid var(--rule-strong);
+  color: var(--muted);
+  font-size: .875rem;
+  line-height: 1.5;
+}
+
+.archive-footer p {
+  flex: 1 1 36rem;
+  max-width: 75ch;
+}
+
+.archive-footer ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  list-style: none;
+}
