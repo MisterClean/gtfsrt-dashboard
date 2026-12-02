@@ -17,10 +17,32 @@ fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// One UTC archive object, and the span of it that the requested days need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Partitions {
+    Utc,
+    Local,
+}
+
+impl Partitions {
+    fn date(self, clock: &Clock, epoch: i64) -> Option<ServiceDate> {
+        match self {
+            Self::Utc => ServiceDate::from_epoch_utc(epoch),
+            Self::Local => clock.local_date(epoch),
+        }
+    }
+
+    fn midnight(self, clock: &Clock, date: ServiceDate) -> Option<i64> {
+        match self {
+            Self::Utc => date.utc_midnight(),
+            Self::Local => clock.local_midnight(date),
+        }
+    }
+}
+
+/// One archive object, and the span of it that the requested days need.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PlannedFile {
-    pub utc_date: String,
+    pub date: String,
     pub alias: String,
     /// Epoch seconds. Rows outside this span are skipped through row-group
     /// statistics, so most of the object's data pages are never fetched.
@@ -28,6 +50,8 @@ pub struct PlannedFile {
     pub window_end: i64,
     /// Service dates whose data is complete once this file has been read.
     pub completes: Vec<u32>,
+    /// The beginning of the object, which can span 23 or 25 hours on a DST change.
+    pub starts_at: i64,
     /// The end of this object, used to detect days cut off by the archive edge.
     pub ends_at: i64,
 }
@@ -38,13 +62,21 @@ pub struct ReadPlan {
     pub dates: Vec<u32>,
 }
 
-/// Works out the UTC objects covering a set of service dates. A service day
-/// overlaps two UTC days in most time zones, so five consecutive weekdays take
-/// six objects, and each object is read only once.
+/// Works out the objects covering a set of service dates. Neighbouring service
+/// days share a partition, and each object is read only once.
 pub fn plan_read(
     dates: &[u32],
     clock: &Clock,
     archive_max: Option<ServiceDate>,
+) -> Result<ReadPlan, String> {
+    plan_read_with_partitions(dates, clock, archive_max, Partitions::Utc)
+}
+
+pub fn plan_read_with_partitions(
+    dates: &[u32],
+    clock: &Clock,
+    archive_max: Option<ServiceDate>,
+    partitions: Partitions,
 ) -> Result<ReadPlan, String> {
     if dates.is_empty() {
         return Err("Choose at least one service day.".to_owned());
@@ -64,9 +96,11 @@ pub fn plan_read(
             .service_origin(date)
             .ok_or_else(|| format!("{date} is outside the supported calendar."))?;
         let (start, end) = (origin, origin + SERVICE_HOURS as i64 * 3600);
-        let first = ServiceDate::from_epoch_utc(start)
+        let first = partitions
+            .date(clock, start)
             .ok_or_else(|| format!("{date} is outside the supported calendar."))?;
-        let last = ServiceDate::from_epoch_utc(end - 1)
+        let last = partitions
+            .date(clock, end - 1)
             .ok_or_else(|| format!("{date} is outside the supported calendar."))?;
         let mut current = first;
         let mut final_file = first;
@@ -91,18 +125,22 @@ pub fn plan_read(
     }
 
     let mut planned = Vec::with_capacity(files.len());
-    for (index, (utc, (start, end, completes))) in files.into_iter().enumerate() {
-        let utc_date = utc.to_string();
-        let midnight = utc
-            .utc_midnight()
-            .ok_or_else(|| format!("{utc} is outside the supported calendar."))?;
+    for (index, (date, (start, end, completes))) in files.into_iter().enumerate() {
+        let starts_at = partitions
+            .midnight(clock, date)
+            .ok_or_else(|| format!("{date} is outside the supported calendar."))?;
+        let ends_at = date
+            .offset(1)
+            .and_then(|next| partitions.midnight(clock, next))
+            .ok_or_else(|| format!("{date} is outside the supported calendar."))?;
         planned.push(PlannedFile {
             alias: format!("rt_{index}.parquet"),
-            utc_date,
-            window_start: start.max(midnight),
-            window_end: end.min(midnight + 86_400),
+            date: date.to_string(),
+            window_start: start.max(starts_at),
+            window_end: end.min(ends_at),
             completes,
-            ends_at: midnight + 86_400,
+            starts_at,
+            ends_at,
         });
     }
     Ok(ReadPlan {
@@ -237,7 +275,7 @@ mod tests {
     #[test]
     fn one_service_day_reads_the_two_utc_objects_it_overlaps() {
         let plan = plan_read(&[20261104], &central(), None).unwrap();
-        let dates: Vec<&str> = plan.files.iter().map(|f| f.utc_date.as_str()).collect();
+        let dates: Vec<&str> = plan.files.iter().map(|f| f.date.as_str()).collect();
         assert_eq!(dates, ["2026-11-04", "2026-11-05"]);
         assert_eq!(plan.files[1].completes, vec![20261104]);
         assert!(plan.files[0].completes.is_empty());
@@ -254,6 +292,28 @@ mod tests {
             .flat_map(|f| f.completes.clone())
             .collect();
         assert_eq!(completes, days);
+    }
+
+    #[test]
+    fn local_partitions_follow_calendar_midnights_on_a_clock_change() {
+        let date = ServiceDate(20261101);
+        let midnight_utc = date.utc_midnight().unwrap();
+        let clock = Clock::from_samples(vec![
+            (midnight_utc, -5 * 3600),
+            (midnight_utc + 7 * 3600, -6 * 3600),
+        ]);
+        let plan = plan_read_with_partitions(&[date.0], &clock, None, Partitions::Local).unwrap();
+        let [sunday, monday] = plan.files.as_slice() else {
+            panic!("expected two local dates")
+        };
+        assert_eq!(sunday.date, "2026-11-01");
+        assert_eq!(sunday.starts_at, midnight_utc + 5 * 3600);
+        assert_eq!(sunday.ends_at - sunday.starts_at, 25 * 3600);
+        assert_eq!(sunday.window_start, midnight_utc + 6 * 3600);
+        assert_eq!(monday.date, "2026-11-02");
+        assert_eq!(monday.window_start, sunday.ends_at);
+        assert_eq!(monday.window_end - monday.window_start, 6 * 3600);
+        assert_eq!(monday.completes, [date.0]);
     }
 
     #[test]

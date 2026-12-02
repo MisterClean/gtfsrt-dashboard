@@ -37,6 +37,8 @@
     units === 'imperial' ? `${int(meters / 1609.34)} mi` : `${int(meters / 1000)} km`;
   const hours = (seconds: number) => `${int(seconds / 3600)} h`;
 
+  const positionOnly = $derived(days.length > 0 && days.every(day => day.method === 'gps_no_trip_ids'));
+
   const groups = $derived<{title: string; steps: Step[]}[]>([
     {
       title: 'Position reports',
@@ -46,12 +48,12 @@
         {key: 'no_vehicle', label: 'No vehicle ID', indent: true, value: q => q.no_vehicle, base: q => q.rows},
         {key: 'bad', label: 'Unusable coordinates', title: 'Outside valid ranges, or exactly (0, 0)', indent: true, value: q => q.bad_coordinate, base: q => q.rows},
         {key: 'repeats', label: 'Repeated polls, and rows on other days’ trips', title: 'What remains after the steps above and the reports used below. Approximate, because rows are counted by hour and reports by service day.', indent: true, value: repeats, base: q => q.rows},
-        {key: 'on_day', label: 'Distinct reports on this day’s trips', title: 'One per vehicle, trip and report time', strong: true, value: q => q.fixes_on_day, base: q => q.rows},
+        {key: 'on_day', label: positionOnly ? 'Distinct measured positions' : 'Distinct reports on this day’s trips', title: positionOnly ? 'One report per vehicle and report time' : 'One per vehicle, trip and report time', strong: true, value: q => q.fixes_on_day, base: q => q.rows},
         {key: 'no_date', label: 'No operating day for that trip nearby', title: 'The trip ID is in the schedule, but no service date within reach runs it, so these reports could not be assigned to a day', indent: true, value: q => q.fixes_no_service_date},
         {key: 'off_route', label: 'More than 120 m off the route line', title: 'Skipped, usually a detour', indent: true, value: q => q.off_route, base: q => q.fixes_on_day},
         {key: 'backward', label: 'Moved backward along the line', title: 'More than 30 m, usually GPS jitter. Held at the furthest point reached rather than removed.', indent: true, value: q => q.backward, base: q => q.fixes_on_day},
         {key: 'fallback', label: 'Fetch time used for a missing report time', title: 'The vehicle report had no timestamp, so the time it was captured stands in', indent: true, value: q => q.fallback_time},
-        {key: 'unmatched', label: 'Trip ID missing from the schedule', title: 'Reports whose trip ID appears in no schedule version in force', indent: true, value: q => q.fixes_trip_unmatched},
+        ...(positionOnly ? [] : [{key: 'unmatched', label: 'Reports without a schedule match', indent: true, value: (q: Quality) => q.fixes_trip_unmatched}]),
       ],
     },
     {

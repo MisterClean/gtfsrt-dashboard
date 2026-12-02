@@ -1,6 +1,7 @@
 // Application state. One selection scopes every view, and results are re-read
 // from the worker's merged rollups whenever it changes.
 import {engine} from '../engine/client';
+import {CHICAGO_ARCHIVE_ID} from '../engine/chicago';
 import {DEFAULT_ARCHIVE_ID} from '../engine/contracts.js';
 import {EngineError, friendlyError} from '../engine/errors';
 import type {
@@ -100,6 +101,7 @@ class AppState {
   /** Which speed scale to color with. A commuter rail network on the bus scale is one solid color. */
   scaleMode = $derived.by((): Mode => {
     if (this.mode !== 'All') return this.mode;
+    if (this.sourceId === CHICAGO_ARCHIVE_ID) return this.feed?.system_id === 'rail' ? 'Rail' : 'Bus';
     return (this.overview?.speed ?? 0) > 9 ? 'Rail' : 'Bus';
   });
 
@@ -254,10 +256,11 @@ class AppState {
     const view = params.get('view') as View | null;
     if (view && ['overview', 'map', 'routes', 'route', 'reliability', 'stops', 'hotspots', 'data'].includes(view)) this.view = view;
     this.routeId = params.get('route');
+    if (this.view === 'route' && !this.routeId) this.view = 'routes';
     const hour = Number(params.get('hour'));
     if (Number.isInteger(hour) && hour >= 0 && hour < 30 && params.has('hour')) this.setMapHour(hour);
     const mode = params.get('mode') as Mode | null;
-    if (mode && ['All', 'Bus', 'Rail', 'Ferry', 'Other', 'Unknown'].includes(mode)) this.mode = mode;
+    this.mode = mode && ['All', 'Bus', 'Rail', 'Ferry', 'Other', 'Unknown'].includes(mode) ? mode : 'All';
     const dates = decodeDates(params, feed);
     return this.selectFeed(feed.base64url, dates.length ? dates : null, true);
   }

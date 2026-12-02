@@ -350,7 +350,7 @@ export interface Feed {
   terms?: string;
 }
 
-export interface ArchiveInfo { id: string; label: string; website?: string; signInUrl?: string; delivery?: 'r2' }
+export interface ArchiveInfo { id: string; label: string; website?: string; signInUrl?: string; delivery?: 'r2'; positionTimezone?: string }
 
 export interface FeedRef { sourceId: string; feedKey: string }
 
@@ -380,6 +380,8 @@ export interface ReadRecord {
 
 export interface ScheduleRecord {
   key: string;
+  /** The archived schedule digest when it supplied route labels for a GPS-only day. */
+  routeLabelsDigest?: string;
   bases: string[];
   retrieved: string[];
   published_before: boolean;

@@ -104,6 +104,43 @@ pub struct Trip {
     pub pattern: u32,
     pub times_start: u32,
     pub has_timepoints: bool,
+    pub stop_headsigns: Option<Box<StopHeadsigns>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StopHeadsigns {
+    first: Option<(i32, String)>,
+    last: Option<(i32, String)>,
+}
+
+impl StopHeadsigns {
+    fn record(&mut self, sequence: i32, headsign: &str) {
+        let headsign = headsign.trim();
+        if headsign.is_empty() {
+            return;
+        }
+        let first = self
+            .first
+            .as_ref()
+            .is_none_or(|(index, _)| sequence < *index);
+        let last = self
+            .last
+            .as_ref()
+            .is_none_or(|(index, _)| sequence > *index);
+        if first {
+            self.first = Some((sequence, headsign.to_lowercase()));
+        }
+        if last {
+            self.last = Some((sequence, headsign.to_lowercase()));
+        }
+    }
+
+    pub fn includes(&self, destination: &str) -> bool {
+        [&self.first, &self.last]
+            .into_iter()
+            .flatten()
+            .any(|(_, headsign)| headsign == destination)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -251,6 +288,7 @@ struct RawTrip {
     direction: u8,
     shape: Option<u32>,
     headsign: String,
+    stop_headsigns: Option<Box<StopHeadsigns>>,
 }
 
 const TIME_UNKNOWN: i32 = i32::MIN;
@@ -393,7 +431,19 @@ impl ScheduleBuilder {
             direction: direction.unwrap_or(2),
             shape,
             headsign: headsign.to_owned(),
+            stop_headsigns: None,
         });
+    }
+
+    pub fn add_trip_stop_headsign(&mut self, trip_id: &str, sequence: i32, headsign: &str) {
+        if !headsign.is_empty()
+            && let Some(trip) = self.trip_ids.get(trip_id)
+        {
+            self.trips[*trip as usize]
+                .stop_headsigns
+                .get_or_insert_with(Box::default)
+                .record(sequence, headsign);
+        }
     }
 
     pub fn add_stop_time(
@@ -434,7 +484,12 @@ impl ScheduleBuilder {
     }
 
     /// Compiles everything added so far.
-    pub fn build(mut self) -> Result<Schedule, String> {
+    pub fn build(self) -> Result<Schedule, String> {
+        self.build_for_route_type(None)
+    }
+
+    /// Compiles a schedule for a position source that covers just one mode.
+    pub fn build_for_route_type(mut self, route_type: Option<i32>) -> Result<Schedule, String> {
         if self.trips.is_empty() || self.stop_time_rows.is_empty() {
             return Err("The schedule has no usable trips or stop times.".to_owned());
         }
@@ -468,7 +523,10 @@ impl ScheduleBuilder {
                 start + self.stop_time_rows[start..].partition_point(|row| row.trip == trip_index);
             let rows = &self.stop_time_rows[start..end];
             start = end;
-            let raw = &self.trips[trip_index as usize];
+            let raw = &mut self.trips[trip_index as usize];
+            if route_type.is_some() && self.routes[raw.route as usize].route_type != route_type {
+                continue;
+            }
             let Some(pattern) = compiler.pattern_for(raw, rows) else {
                 dropped += 1;
                 continue;
@@ -493,6 +551,7 @@ impl ScheduleBuilder {
                 pattern,
                 times_start,
                 has_timepoints: any_flag,
+                stop_headsigns: raw.stop_headsigns.take(),
             });
             compiler.patterns[pattern as usize].trip_count += 1;
         }

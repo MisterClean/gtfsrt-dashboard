@@ -84,6 +84,7 @@ class Run {
   readonly abort = new AbortController();
   /** Schedules being fetched ahead of need, by schedule key. */
   readonly scheduleTables = new Map<string, Map<string, Promise<File | null>>>();
+  readonly routeLabels = new Map<string, RouteLabel[]>();
 
   cancel() {
     this.cancelled = true;
@@ -266,6 +267,15 @@ async function downloadObject(run: Run, object: ArchiveObject, label: string, si
   return file;
 }
 
+async function downloadWholePosition(run: Run, object: ArchiveObject, label: string, size: number, onBytes: (bytes: number) => void): Promise<File> {
+  const response = await fetchArchive(object, {signal: run.abort.signal}, 90_000);
+  if (!response.ok) throw new Error(`Archive ${label} returned HTTP ${response.status} while reading positions.`);
+  const blob = await readBlob(response, size, `Archive ${label}`, onBytes);
+  if (blob.size !== size) throw new Error(`Archive ${label} returned an unexpected size.`);
+  await verifyArchiveDigest(object, blob);
+  return new File([blob], 'data.parquet');
+}
+
 /** Registers a file already held in memory for the length of `use`. */
 async function withLocalFile<T>(run: Run, alias: string, file: File, use: () => Promise<T>) {
   await run.wait(ensureDatabase());
@@ -293,11 +303,12 @@ async function withFile<T>(run: Run, alias: string, object: ArchiveObject, use: 
 
 interface ScheduleChoice { key: string; bases: string[]; retrieved: string[]; published_before: boolean }
 interface PlannedFile {
-  utc_date: string;
+  date: string;
   alias: string;
   window_start: number;
   window_end: number;
   completes: number[];
+  starts_at: number;
   ends_at: number;
 }
 
@@ -345,6 +356,38 @@ async function tableOf(run: Run, sql: string) {
   return {rows: result.numRows, column};
 }
 
+interface RouteLabel {
+  id: string; short_name: string; long_name: string; route_type?: number; color: string; text_color: string;
+}
+
+async function routeLabelsOf(run: Run, sql: string) {
+  const {rows, column} = await tableOf(run, sql);
+  const id = column('route_id'), short = column('route_short_name'), long = column('route_long_name');
+  const type = column('route_type'), color = column('route_color'), textColor = column('route_text_color');
+  return Array.from({length: rows}, (_, i): RouteLabel => ({
+    id: text(id.get(i)), short_name: text(short.get(i)), long_name: text(long.get(i)),
+    route_type: optional(type.get(i)), color: text(color.get(i)), text_color: text(textColor.get(i)),
+  }));
+}
+
+/** GPS-only measurement can use route labels without loading trips or stop times. */
+async function loadRouteLabels(run: Run, choice: ScheduleChoice) {
+  const existing = run.routeLabels.get(choice.key);
+  if (existing) return existing;
+  const routes: RouteLabel[] = [];
+  for (const base of choice.bases) {
+    const file = await run.wait(fetchWhole(run, run.archive.schedule!(`${base}/routes.parquet`), 'Schedule route labels', MAX_SCHEDULE_TABLE_BYTES));
+    if (!file) continue;
+    const alias = 'schedule_routes.parquet';
+    const labels = await withLocalFile(run, alias, file, async () => routeLabelsOf(run,
+      Engine.scheduleQuery('routes', JSON.stringify(await columnsOf(run, alias)), alias)));
+    routes.push(...labels);
+  }
+  const mode = routes.filter(route => route.route_type === run.archive.routeType);
+  run.routeLabels.set(choice.key, mode);
+  return mode;
+}
+
 /** Compiles the schedule tables into the engine. */
 async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
   const {engine: target} = run;
@@ -364,7 +407,10 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
       const alias = `schedule_${table}.parquet`;
       await run.span(`schedule ${table}`, () => withLocalFile(run, alias, file, async () => {
         const columns = JSON.stringify(await run.span(`schedule ${table} describe`, () => columnsOf(run, alias)));
-        const sql = Engine.scheduleQuery(table, columns, alias);
+        const ctaBus = run.archive.tripMatching === 'cta-bus';
+        const sql = ctaBus && table === 'stop_times'
+          ? Engine.stopTimesWithHeadsignsQuery(columns, alias)
+          : Engine.scheduleQuery(table, columns, alias);
         if (table === 'stop_times') {
           await stream(run, sql, batch => {
             const [tripOffsets, tripBytes] = textColumn(batch, 'trip_id');
@@ -373,6 +419,10 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
             const [departureOffsets, departureBytes] = textColumn(batch, 'departure_time');
             target.pushStopTimes(tripOffsets, tripBytes, stopOffsets, stopBytes, numberColumn(batch, 'stop_sequence'),
               arrivalOffsets, arrivalBytes, departureOffsets, departureBytes, numberColumn(batch, 'timepoint'));
+            if (ctaBus) {
+              const [headsignOffsets, headsignBytes] = textColumn(batch, 'stop_headsign');
+              target.pushStopHeadsigns(tripOffsets, tripBytes, numberColumn(batch, 'stop_sequence'), headsignOffsets, headsignBytes);
+            }
           });
         } else if (table === 'shapes') {
           await stream(run, sql, batch => {
@@ -380,6 +430,10 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
             target.pushShapes(shapeOffsets, shapeBytes, numberColumn(batch, 'shape_pt_sequence'),
               numberColumn(batch, 'shape_pt_lat'), numberColumn(batch, 'shape_pt_lon'));
           });
+        } else if (table === 'routes') {
+          for (const route of await routeLabelsOf(run, sql)) {
+            target.addRoute(route.id, route.short_name, route.long_name, route.route_type, route.color, route.text_color);
+          }
         } else {
           const {rows, column} = await tableOf(run, sql);
           switch (table) {
@@ -391,14 +445,6 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
                   target.setTimezone(zone);
                   timezone ??= zone;
                 }
-              }
-              break;
-            }
-            case 'routes': {
-              const id = column('route_id'), short = column('route_short_name'), long = column('route_long_name');
-              const type = column('route_type'), color = column('route_color'), textColor = column('route_text_color');
-              for (let i = 0; i < rows; i++) {
-                target.addRoute(text(id.get(i)), text(short.get(i)), text(long.get(i)), optional(type.get(i)), text(color.get(i)), text(textColor.get(i)));
               }
               break;
             }
@@ -439,7 +485,7 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
     }
   }
   run.stage(`Placing stops on the ${label} route lines`, undefined, undefined, undefined, {phase: 'schedule'});
-  const meta = target.finishSchedule();
+  const meta = target.finishSchedule(run.archive.routeType);
   await run.wait(putEntry('schedules', scheduleKey(run.cacheKey, key), {meta} satisfies ScheduleEntry));
   const record: ScheduleRecord = {
     key, bases: choice.bases.map(base => run.archive.schedule!(base).url), retrieved: choice.retrieved, published_before: choice.published_before,
@@ -521,13 +567,13 @@ function openFeedEngine(cacheKey: string) {
 }
 
 /** Restores a cached day. Returns false when it has to be analysed again. */
-async function restoreDay(run: Run, date: number, scheduleChoice?: string | null) {
+async function restoreDay(run: Run, date: number, scheduleChoice?: string | null, positionGaps?: string) {
   const version = Engine.metricVersion();
   const key = dayKey(run.cacheKey, date, version);
   const entry = await run.wait(getEntry<DayEntry>('days', key));
   if (!entry) return false;
   if (run.archive.committed) {
-    if (!entry.positions?.length || entry.scheduleChoice !== scheduleChoice) return false;
+    if (!entry.positions?.length || entry.scheduleChoice !== scheduleChoice || entry.positionGaps !== positionGaps) return false;
     const matches = await run.wait(Promise.all(entry.positions.map(async ([date, sha256]) =>
       ((await run.archive.position(date))?.sha256 ?? null) === sha256)));
     if (matches.some(match => !match)) return false;
@@ -544,6 +590,7 @@ async function restoreDay(run: Run, date: number, scheduleChoice?: string | null
     else tripMatches.delete(date);
     if (imported && entry.method) dayMethods.set(date, entry.method);
     else dayMethods.delete(date);
+    if (imported && entry.scheduleRecord) run.emit({event: 'schedule', record: entry.scheduleRecord});
     return imported;
   } catch (error) {
     if (error instanceof RunStopped) throw error;
@@ -559,12 +606,12 @@ async function restoreDay(run: Run, date: number, scheduleChoice?: string | null
  * Saves a finished day, last of all writing the entry that makes it visible, so a
  * partly saved day can never be restored as if it were whole.
  */
-async function saveDay(run: Run, date: number, digest: string, cube: Uint8Array, events: Uint8Array | null, tripMatch: number | null, method: DayMethod, positions?: DayEntry['positions'], scheduleChoice?: string | null) {
+async function saveDay(run: Run, date: number, entry: Omit<DayEntry, 'savedAt'>, events: Uint8Array | null) {
   const version = Engine.metricVersion();
   const key = dayKey(run.cacheKey, date, version);
   if (events && !(await run.wait(putEntry('events', key, {events} satisfies EventsEntry)))) return false;
-  if (!(await run.wait(putEntry('days', key, {cube, digest, savedAt: new Date().toISOString(), tripMatch, method, positions, scheduleChoice} satisfies DayEntry)))) return false;
-  return run.wait(putEntry('dayIndex', key, {bytes: cube.byteLength} satisfies DayIndexEntry));
+  if (!(await run.wait(putEntry('days', key, {...entry, savedAt: new Date().toISOString()} satisfies DayEntry)))) return false;
+  return run.wait(putEntry('dayIndex', key, {bytes: entry.cube.byteLength} satisfies DayIndexEntry));
 }
 
 function rememberEvents(date: number) {
@@ -577,6 +624,20 @@ function rememberEvents(date: number) {
 async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult) {
   const {dates} = request;
   const target = run.engine;
+  const sortedDates = [...new Set(dates)].sort((a, b) => a - b);
+  const ctaBus = run.archive.tripMatching === 'cta-bus';
+  const unavailableTripMatching = run.archive.tripMatching === 'unavailable';
+  const knownGaps = run.archive.positionGaps ? await run.wait(run.archive.positionGaps()) : [];
+  if (run.archive.localPartitions && run.archive.timezone) {
+    target.setClock(clockSamples(run.archive.timezone, sortedDates[0], sortedDates[sortedDates.length - 1]));
+  }
+  const dayGaps = (date: number) => {
+    const origin = target.serviceOrigin(date);
+    return origin === undefined ? [] : knownGaps.filter(gap => gap.start < origin + 30 * 3600 && gap.end > origin);
+  };
+  const cachedGaps = (date: number) => run.archive.positionGaps ? JSON.stringify(dayGaps(date)) : undefined;
+  const planRead = (days: number[]): {files: PlannedFile[]} => JSON.parse(
+    target.planRead(JSON.stringify(days), run.feed.date_max, run.archive.localPartitions === true));
 
   const schedule = run.archive.schedule;
   const loadScheduleCatalog = () => schedule && run.span('schedules.json', () => archiveJson(schedule('schedules.json'), 'Schedule catalog'));
@@ -596,8 +657,8 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
   }
   const committedChoice = (date: number) => committedScheduleUrl ? choices.get(date)?.key ?? null : undefined;
   const remaining: number[] = [];
-  for (const date of [...new Set(dates)].sort((a, b) => a - b)) {
-    if (await restoreDay(run, date, committedChoice(date))) {
+  for (const date of sortedDates) {
+    if (await restoreDay(run, date, committedChoice(date), cachedGaps(date))) {
       result.cached.push(date);
       run.emit({event: 'day', date, cached: true, saved: true, partial: false});
     } else {
@@ -639,7 +700,7 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
   }
   // Start fetching the schedule tables now. They arrive while the archive files are read.
   for (const choice of choices.values()) {
-    if (!target.isCompiled(choice.key)) prefetchSchedule(run, choice);
+    if (!unavailableTripMatching && !target.isCompiled(choice.key)) prefetchSchedule(run, choice);
   }
 
   // The time zone comes first: service days can't be located in UTC files without it.
@@ -648,7 +709,7 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
   const firstChoice = remaining.map(date => choices.get(date)).find(Boolean);
   let timezone: string | null = null;
   let estimated = false;
-  if (firstChoice) {
+  if (firstChoice && !unavailableTripMatching) {
     timezone = savedZone && !savedZone.estimated ? savedZone.timezone : await run.span('timezone', () => timezoneOf(run, firstChoice));
     if (timezone) await run.wait(putEntry('feeds', run.cacheKey, {timezone, estimated: false} satisfies FeedEntry));
   }
@@ -664,16 +725,16 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
   if (estimated) notes.push(`The archive has no schedule stating this agency's time zone, so ${timezone} was estimated from vehicle positions. Hours of the day may be off if that is wrong.`);
   target.setClock(clockSamples(timezone, remaining[0], remaining[remaining.length - 1]));
 
-  const plan: {files: PlannedFile[]} = JSON.parse(target.planRead(JSON.stringify(remaining), run.feed.date_max));
+  const plan = planRead(remaining);
   target.clearBuffer();
   const totalFiles = plan.files.length;
   // Size every file up front, in parallel. It gives the progress bar a byte total
   // and costs one round trip rather than one per file.
   run.stage('Checking the archive files', 0, 0, remaining.length, {phase: 'lookup'});
   async function locate(file: PlannedFile) {
-    const object = await run.archive.position(file.utc_date);
+    const object = await run.archive.position(file.date);
     if (!object) return null;
-    const size = await objectSize(run, object, `Archive ${file.utc_date}`);
+    const size = await objectSize(run, object, `Archive ${file.date}`);
     return size === null ? null : {object, size};
   }
   // A failed lookup gets another chance when its turn comes. Earlier days can still finish.
@@ -691,18 +752,19 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
   const downloaded: number[] = plan.files.map(() => 0);
   const startDownload = (index: number) => {
     const position = positions[index];
-    if (!position || downloads[index] || !position.size || position.size > PREFETCH_MAX_BYTES) return;
+    if (!position || downloads[index] || !position.size || (!run.archive.wholePositions && position.size > PREFETCH_MAX_BYTES)) return;
     const {object, size} = position;
-    const label = plan.files[index].utc_date;
+    const label = plan.files[index].date;
     const after = downloads[index - 1]?.catch(() => {}) ?? Promise.resolve();
-    const started = after.then(() => run.span(`file ${label} download`, () => downloadObject(run, object, label, size, bytes => (downloaded[index] += bytes))));
+    const download = run.archive.wholePositions ? downloadWholePosition : downloadObject;
+    const started = after.then(() => run.span(`file ${label} download`, () => download(run, object, label, size, bytes => (downloaded[index] += bytes))));
     started.catch(() => {});
     downloads[index] = started;
   };
 
   for (const [fileIndex, file] of plan.files.entries()) {
     const started = performance.now();
-    const label = `${file.utc_date}`;
+    const label = file.date;
     const dayIndex = completedDays + 1;
     const progress = (within: number) => (fileIndex + within) / totalFiles;
     const position = positions[fileIndex] === undefined ? (positions[fileIndex] = await run.wait(locate(file))) : positions[fileIndex];
@@ -710,16 +772,18 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
     startDownload(fileIndex);
     startDownload(fileIndex + 1);
     run.stage(`Checking the ${label} archive file`, progress(0), dayIndex, remaining.length, {phase: 'read', bytesDone: bytesBefore, bytesTotal});
-    const record: ReadRecord = {date: file.utc_date, url: position?.object.url ?? null, bytes: size, status: position ? 'read' : 'missing', rows: 0, seconds: 0, sql: ''};
+    const record: ReadRecord = {date: file.date, url: position?.object.url ?? null, bytes: size, status: position ? 'read' : 'missing', rows: 0, seconds: 0, sql: ''};
     if (!position) {
-      missing.push([file.ends_at - 86400, file.ends_at]);
+      missing.push([file.starts_at, file.ends_at]);
     } else {
       enforceObjectSize(size, `Archive ${label}`);
       const {object} = position;
       let firstFetch = file.window_end;
       const read = async () => {
         const columns = await run.span(`file ${label} describe`, () => columnsOf(run, file.alias));
-        const sql = Engine.fixesQuery(JSON.stringify(columns), file.alias, file.window_start, file.window_end);
+        const sql = run.archive.positionQuery
+          ? run.archive.positionQuery(columns, file.alias, file.window_start, file.window_end)
+          : Engine.fixesQuery(JSON.stringify(columns), file.alias, file.window_start, file.window_end);
         record.sql = sql;
         let lastReport = 0;
         await run.span(`file ${label} query`, () => stream(run, sql, batch => {
@@ -727,20 +791,21 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
           if (object.firstPartition) {
             for (const time of fetched) firstFetch = Math.min(firstFetch, time);
           }
-          const [tripOffsets, tripBytes] = textColumn(batch, 'trip_id');
+          const [tripOffsets, tripBytes] = textColumn(batch, ctaBus ? 'source_trip_key' : 'trip_id');
           const [vehicleOffsets, vehicleBytes] = textColumn(batch, 'vehicle_id');
           const [routeOffsets, routeBytes] = textColumn(batch, 'route_id');
           const [dateOffsets, dateBytes] = textColumn(batch, 'start_date');
           const [timeOffsets, timeBytes] = textColumn(batch, 'start_time');
           target.pushFixes(fetched, numberColumn(batch, 'timestamp'), numberColumn(batch, 'latitude'), numberColumn(batch, 'longitude'),
             numberColumn(batch, 'occupancy_status'), numberColumn(batch, 'differential'),
-            tripOffsets, tripBytes, vehicleOffsets, vehicleBytes, routeOffsets, routeBytes, dateOffsets, dateBytes, timeOffsets, timeBytes);
+            tripOffsets, tripBytes, vehicleOffsets, vehicleBytes, routeOffsets, routeBytes, dateOffsets, dateBytes, timeOffsets, timeBytes,
+            run.archive.positionQuery ? numberColumn(batch, 'approximate') : undefined);
           record.rows += fetched.length;
           const now = performance.now();
           if (now - lastReport > 250 && fetched.length) {
             lastReport = now;
-            // Files are written in time order, so the clock shows how far along we are.
-            const within = Math.min(1, Math.max(0, (fetched[fetched.length - 1] - file.window_start) / (file.window_end - file.window_start)));
+            const within = Math.min(1, Math.max(0, object.rows && run.archive.positionQuery ? record.rows / object.rows
+              : (fetched[fetched.length - 1] - file.window_start) / (file.window_end - file.window_start)));
             run.stage(`Reading ${label} from the archive`, progress(within), dayIndex, remaining.length, {phase: 'read', bytesDone: bytesBefore + within * size, bytesTotal});
           }
         }));
@@ -775,9 +840,18 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
       processed.add(date);
       const dayNotes = [...notes];
       const choice = choices.get(date);
+      const gaps = dayGaps(date);
+      const outages = gaps.filter(gap => !gap.reduced).map(gap => [Math.floor(gap.start), Math.ceil(gap.end)] as [number, number]);
+      const reduced = gaps.some(gap => gap.reduced);
+      for (const gap of gaps) dayNotes.push(`Chicago Transit Alerts · ${gap.note}.`);
+      let routes: RouteLabel[] | undefined;
       if (choice && !failedSchedules.has(choice.key)) {
         try {
-          await run.span('schedule', () => loadSchedule(run, choice, formatDate(date)));
+          if (unavailableTripMatching) {
+            routes = await run.span('schedule route labels', () => loadRouteLabels(run, choice));
+          } else {
+            await run.span('schedule', () => loadSchedule(run, choice, formatDate(date)));
+          }
         } catch (error) {
           if (error instanceof RunStopped) throw error;
           // A dropped connection says nothing about the schedule. Falling back to GPS speeds
@@ -791,30 +865,40 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
       }
       const failure = choice && failedSchedules.get(choice.key);
       if (failure) dayNotes.push(`The schedule for ${formatDate(date)} couldn't be read: ${failure}`);
-      const joined = Boolean(choice) && !failure;
+      const joined = Boolean(choice) && !failure && !unavailableTripMatching;
 
       run.stage(`Analyzing ${formatDate(date)}`, progress(1), dayIndex, remaining.length, {phase: 'analyze', date, bytesDone: bytesBefore, bytesTotal});
-      const match = joined ? target.tripMatchRate(choice!.key) : 0;
+      const match = joined ? target.tripMatchRate(choice!.key, ctaBus ? date : undefined) : 0;
       const hasFixes = target.fixCount() > 0;
       if (joined && hasFixes && match >= MIN_TRIP_MATCH && match < NOTE_TRIP_MATCH) {
-        dayNotes.push(`${formatDate(date)}: ${(match * 100).toFixed(0)}% of realtime trip IDs match the schedule, and the rest are left out. This is normal for a feed shared with other agencies, but check the share of scheduled trips observed.`);
+        dayNotes.push(ctaBus
+          ? `${formatDate(date)}: ${(match * 100).toFixed(0)}% of Bus Tracker observations were matched to a scheduled trip. The rest are left out of schedule-based measures.`
+          : `${formatDate(date)}: ${(match * 100).toFixed(0)}% of realtime trip IDs match the schedule, and the rest are left out. This is normal for a feed shared with other agencies, but check the share of scheduled trips observed.`);
       }
-      const method = chooseMethod({
+      let method = chooseMethod({
         hasSchedule: Boolean(choice), publishedBefore: choice?.published_before ?? true, scheduleFailed: Boolean(failure),
         hasFixes, match, minMatch: MIN_TRIP_MATCH,
       });
+      if (unavailableTripMatching) method = 'gps_no_trip_ids';
+      if (ctaBus) {
+        if (method === 'schedule') method = 'schedule_inferred';
+        if (method === 'schedule_later') method = 'schedule_inferred_later';
+        if (method === 'gps_low_match') method = 'gps_low_inferred_match';
+      }
       const useSchedule = usesSchedule(method);
       // Measured whenever positions were compared with a schedule, even if the match was
       // too low to use it. Null when there was nothing to compare.
       const tripMatch = joined && hasFixes ? match : null;
       tripMatches.set(date, tripMatch);
       dayMethods.set(date, method);
-      const missingJson = JSON.stringify(missing);
+      const missingJson = JSON.stringify(useSchedule ? [...missing, ...outages] : missing);
       const notesJson = JSON.stringify(dayNotes);
       const analysisStarted = performance.now();
       const output = (useSchedule
-        ? target.processDay(date, choice!.key, file.ends_at, missingJson, notesJson)
-        : target.processGpsDay(date, file.ends_at, missingJson, notesJson)) as {status: string; cube?: Uint8Array; events?: Uint8Array; meta?: Uint8Array; digest?: string};
+        ? target.processDay(date, choice!.key, file.ends_at, missingJson, notesJson, ctaBus ? reduced : undefined)
+        : target.processGpsDay(date, file.ends_at, missingJson, notesJson, run.archive.positionQuery ? JSON.stringify({
+          route_type: run.archive.routeType, routes, schedule: choice?.key, outages, reduced_polling: reduced,
+        }) : undefined)) as {status: string; cube?: Uint8Array; events?: Uint8Array; meta?: Uint8Array; digest?: string};
       run.spans.push({name: `process ${formatDate(date)}`, start: Math.round(analysisStarted - run.origin), end: Math.round(performance.now() - run.origin)});
       completedDays += 1;
 
@@ -823,20 +907,28 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
         result.unavailable.push({date, reason});
         run.emit({event: 'unavailable', date, reason});
       } else {
+        const digest = useSchedule ? choice!.key : output.digest!;
+        const scheduleRecord: ScheduleRecord | undefined = routes?.length && choice && !failure ? {
+          key: digest, routeLabelsDigest: choice.key,
+          bases: choice.bases.map(base => run.archive.schedule!(`${base}/routes.parquet`).url),
+          retrieved: choice.retrieved, published_before: choice.published_before, timezone, warnings: [],
+        } : undefined;
+        if (scheduleRecord) run.emit({event: 'schedule', record: scheduleRecord});
         // Only a whole day is saved. A partial one is read again next time, because
         // the archive may have the rest by then.
         let saved = false;
         if (output.status === 'complete' && output.cube) {
           saved = true;
-          const digest = useSchedule ? choice!.key : output.digest!;
           if (output.meta) saved = await run.wait(putEntry('schedules', scheduleKey(run.cacheKey, digest), {meta: output.meta} satisfies ScheduleEntry));
-          let inputs: DayEntry['positions'];
+          let positions: DayEntry['positions'];
           if (run.archive.committed) {
-            const day: {files: PlannedFile[]} = JSON.parse(target.planRead(JSON.stringify([date]), run.feed.date_max));
-            inputs = await run.wait(Promise.all(day.files.map(async ({utc_date}) =>
-              [utc_date, (await run.archive.position(utc_date))?.sha256 ?? null] as [string, string | null])));
+            positions = await run.wait(Promise.all(planRead([date]).files.map(async ({date}) =>
+              [date, (await run.archive.position(date))?.sha256 ?? null] as [string, string | null])));
           }
-          saved = saved && (await saveDay(run, date, digest, output.cube, output.events ?? null, tripMatch, method, inputs, committedChoice(date)));
+          saved = saved && (await saveDay(run, date, {
+            cube: output.cube, digest, tripMatch, method, positions, scheduleChoice: committedChoice(date),
+            positionGaps: cachedGaps(date), scheduleRecord,
+          }, output.events ?? null));
           if (saved) {
             if (output.events) rememberEvents(date);
           }

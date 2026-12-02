@@ -8,6 +8,8 @@ Pick an agency and some days. Your browser reads the public archive directly and
 
 The method comes from the [CTA Bus Speed Scorecard](https://michaelmclean.me/cta-bus-speed-scorecard), generalized from one city's bus tracker to any agency publishing GTFS-RT and GTFS.
 
+Choose **Chicago Transit Authority · Bus** or **Chicago Transit Authority · Rail** from the agency picker for CTA service. Vehicle positions come from the [Chicago Transit Alerts archive](https://chicagotransitalerts.app/subscribe/#use-the-data). Bus reports can include schedule-based measures when observations match the CTA GTFS timetable through the [Transit Almanac archive](https://transitalmanac.app/archive/). Rail reports show GPS speeds and use the timetable for route labels when available.
+
 ## What it answers
 
 | Report | Questions it answers |

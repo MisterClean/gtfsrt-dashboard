@@ -3,6 +3,7 @@
 export const ARCHIVE = 'https://storage.googleapis.com/parquet.gtfsrt.io/';
 export const DEFAULT_ARCHIVE_ID = 'gtfsrt-io';
 export const ALMANAC_R2 = 'https://data.transitalmanac.app/compat/v1/';
+export const CHICAGO_POSITIONS = 'https://data.chicagotransitalerts.app/positions/';
 export const MAX_METADATA_BYTES = 8 * 1024 * 1024;
 /** Largest single schedule table we will read. Bounds a bad catalog entry. */
 export const MAX_SCHEDULE_TABLE_BYTES = 64 * 1024 * 1024;

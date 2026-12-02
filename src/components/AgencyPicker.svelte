@@ -7,11 +7,13 @@
   import {addIsoDays, feedId, groupOf, shortDate, STATUS_BADGE, type FeedHealth, type HealthGroup} from '../lib/health';
   import {app, feedLabel} from '../lib/state.svelte';
   import {engine} from '../engine/client';
-  import type {Feed} from '../engine/types';
+  import {CHICAGO_ARCHIVE_ID} from '../engine/chicago';
+  import type {ArchiveInfo, Feed} from '../engine/types';
 
   let open = $state(false);
   let root = $state<HTMLElement>();
   const otherSources = $derived(app.sources.filter(source => source.id !== app.sourceId && !source.signInUrl));
+  const chicago = $derived(otherSources.find(source => source.id === CHICAGO_ARCHIVE_ID));
   let otherCatalogs = $state.raw<Partial<Record<string, Promise<Feed[]>>>>({});
 
   function toggle() {
@@ -60,6 +62,33 @@
   const badge = (h: FeedHealth | null) => (h && h.status !== 'ok' ? STATUS_BADGE[h.status] : '');
 </script>
 
+{#snippet archiveGroup(source: ArchiveInfo)}
+  {@const catalog = otherCatalogs[source.id]}
+  {#if catalog}
+    <section>
+      <h3 class="source-heading">{source.label}</h3>
+      {#await catalog}
+        <p class="catalog-notice fine" role="status">Loading agencies…</p>
+      {:then feeds}
+        {#if feeds.length}
+          <ul>
+            {#each feeds as feed (feed.base64url)}
+              <li><button class="row" onclick={() => chooseFrom(source.id, feed)}>
+                <span class="name">{feedLabel(feed)}</span>
+                <span class="meta">{meta(feed, null)}</span>
+              </button></li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="catalog-notice fine">No agencies are listed.</p>
+        {/if}
+      {:catch}
+        <p class="catalog-notice fine">Couldn’t load agencies. Reopen the picker to retry.</p>
+      {/await}
+    </section>
+  {/if}
+{/snippet}
+
 <svelte:window onpointerdown={outside} onkeydown={event => { if (event.key === 'Escape') open = false; }} />
 
 <div class="agency" bind:this={root}>
@@ -73,6 +102,7 @@
   </button>
   {#if open}
     <div class="panel" role="dialog" aria-label="Choose a transit agency">
+      {#if chicago}{@render archiveGroup(chicago)}{/if}
       {#if otherSources.length}<h3 class="source-heading">{app.source?.label}</h3>{/if}
       {#each sections as section}
         <section>
@@ -94,31 +124,8 @@
           </ul>
         </section>
       {/each}
-      {#each otherSources as source (source.id)}
-        {@const catalog = otherCatalogs[source.id]}
-        {#if catalog}
-          <section>
-            <h3 class="source-heading">{source.label}</h3>
-            {#await catalog}
-              <p class="catalog-notice fine" role="status">Loading agencies…</p>
-            {:then feeds}
-              {#if feeds.length}
-                <ul>
-                  {#each feeds as feed (feed.base64url)}
-                    <li><button class="row" onclick={() => chooseFrom(source.id, feed)}>
-                      <span class="name">{feedLabel(feed)}</span>
-                      <span class="meta">{meta(feed, null)}</span>
-                    </button></li>
-                  {/each}
-                </ul>
-              {:else}
-                <p class="catalog-notice fine">No agencies are listed.</p>
-              {/if}
-            {:catch}
-              <p class="catalog-notice fine">Couldn’t load agencies. Reopen the picker to retry.</p>
-            {/await}
-          </section>
-        {/if}
+      {#each otherSources.filter(source => source.id !== CHICAGO_ARCHIVE_ID) as source (source.id)}
+        {@render archiveGroup(source)}
       {/each}
       {#if hiddenCount || app.showAllFeeds}
         <label class="all">

@@ -42,7 +42,7 @@
   const speedsOnly = $derived(coverage.mode === 'gps');
   const withheld = $derived(scheduleSuppressed(coverage));
   const caveat = $derived(coverageNote(coverage));
-  const matchText = $derived(coverage.matchRate === null ? '' : `${Math.round(coverage.matchRate * 100)}% trip-ID match`);
+  const matchText = $derived(coverage.matchRate === null ? '' : `${Math.round(coverage.matchRate * 100)}% schedule match`);
   const onTimeShown = $derived(!!o && !withheld && isShown(o.on_time.total));
   const onTimeShare = $derived(o && onTimeShown ? share(o.on_time.on_time, o.on_time.total) : null);
   const lateShare = $derived(o && onTimeShown ? share(o.on_time.late, o.on_time.total) : null);
@@ -98,7 +98,7 @@
       <div class="stat">
         <dt><Term topic="speed" def={DEFINITIONS.speed}>Operating speed</Term></dt>
         <dd>{speed(o.speed, app.units)} <small>{unit}</small></dd>
-        <div class="sub">{speedsOnly ? 'GPS only, no schedule to compare' : `${speed(o.scheduled_speed, app.units)} scheduled, stops included`}</div>
+        <div class="sub">{speedsOnly ? 'GPS-only measurement' : `${speed(o.scheduled_speed, app.units)} scheduled, stops included`}</div>
       </div>
       <div class="stat">
         <dt><Term topic="period">Peak speed</Term></dt>
@@ -123,7 +123,7 @@
             <div class="sub">{pct(observedShare, 1)} of {int(o.trips_scheduled_per_day)} scheduled{#if matchText} · {matchText}{/if}</div>
           {:else}
             <dd>—</dd>
-            <div class="sub">{withheld ? `withheld, ${matchText || 'schedule match too low'}` : 'No schedule to compare with'}</div>
+            <div class="sub">{withheld ? `withheld, ${matchText || 'schedule match too low'}` : 'No schedule comparison'}</div>
           {/if}
         </div>
         {#if o.headways}

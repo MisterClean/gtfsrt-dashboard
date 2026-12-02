@@ -2,6 +2,7 @@
 //!
 //! The crate is plain Rust with no browser dependencies, so everything is tested
 //! natively. `transit-wasm` wraps it for the Web Worker.
+pub mod cta;
 pub mod cube;
 pub mod day;
 pub mod geo;

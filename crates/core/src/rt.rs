@@ -1,10 +1,10 @@
 //! Realtime vehicle positions buffered between archive files.
 //!
-//! A service day spans two UTC archive files, so fixes wait here until every
-//! file covering a day has been read. IDs are interned to keep each fix compact
-//! on feeds that report millions of positions a day.
+//! Fixes wait here until every archive partition covering the service day has
+//! been read. Interning keeps fixes compact on feeds that report millions of
+//! positions a day.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// A string interner over raw bytes from Arrow columns.
 #[derive(Default)]
@@ -60,6 +60,13 @@ pub struct Fix {
     pub descriptor: u32,
     pub vehicle: u32,
     pub occupancy: i8,
+    pub approximate: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Ingestion {
+    Trip,
+    Position { approximate: bool },
 }
 
 /// One row of realtime input, already decoded from its source columns.
@@ -102,12 +109,23 @@ pub struct RtBuffer {
     pub polls: Vec<u32>,
     pub hours: FxHashMap<u32, HourCounts>,
     last_poll: u32,
+    position_polls: FxHashSet<u32>,
 }
 
 impl RtBuffer {
     /// Adds one row, recording why it was unusable when it is. Rows without a
     /// trip are out-of-service moves and layovers, which the metrics exclude.
     pub fn push(&mut self, raw: RawFix<'_>) {
+        self.push_with_policy(raw, Ingestion::Trip);
+    }
+
+    /// Keeps observations without a trip ID and records approximate reports as
+    /// trajectory breaks for GPS analysis.
+    pub fn push_position(&mut self, raw: RawFix<'_>, approximate: bool) {
+        self.push_with_policy(raw, Ingestion::Position { approximate });
+    }
+
+    fn push_with_policy(&mut self, raw: RawFix<'_>, ingestion: Ingestion) {
         if !raw.fetch.is_finite() || raw.fetch <= 0.0 {
             return;
         }
@@ -116,7 +134,11 @@ impl RtBuffer {
         let counts = self.hours.entry(hour).or_default();
         counts.rows += 1;
         if fetch != self.last_poll {
-            self.polls.push(fetch);
+            // The position archive groups rows by vehicle, so a single poll
+            // can reappear at each vehicle boundary in a daily partition.
+            if matches!(ingestion, Ingestion::Trip) || self.position_polls.insert(fetch) {
+                self.polls.push(fetch);
+            }
             self.last_poll = fetch;
         }
         if raw.differential {
@@ -126,14 +148,18 @@ impl RtBuffer {
             counts.no_vehicle += 1;
             return;
         };
+        let approximate = matches!(ingestion, Ingestion::Position { approximate: true });
         if !crate::geo::valid_coordinate(f64::from(raw.lat), f64::from(raw.lon)) {
             counts.bad_coordinate += 1;
-            return;
+            if !approximate {
+                return;
+            }
         }
-        let Some(trip_id) = raw.trip_id.filter(|t| !t.is_empty()) else {
+        let trip_id = raw.trip_id.unwrap_or_default();
+        if trip_id.is_empty() && matches!(ingestion, Ingestion::Trip) {
             counts.no_trip += 1;
             return;
-        };
+        }
         // A report time a day from when it was fetched is bad data, such as milliseconds.
         let plausible = raw.timestamp.is_finite()
             && raw.timestamp > raw.fetch - MAX_REPORT_AGE_S
@@ -174,6 +200,7 @@ impl RtBuffer {
             descriptor,
             vehicle,
             occupancy: raw.occupancy,
+            approximate,
         });
     }
 
@@ -182,6 +209,7 @@ impl RtBuffer {
         let cutoff = epoch.max(0) as u32;
         self.fixes.retain(|fix| fix.time >= cutoff);
         self.polls.retain(|poll| *poll >= cutoff);
+        self.position_polls.retain(|poll| *poll >= cutoff);
         self.hours
             .retain(|hour, _| i64::from(*hour) * 3600 >= i64::from(cutoff) - 3600);
     }
