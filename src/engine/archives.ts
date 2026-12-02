@@ -227,7 +227,7 @@ export function almanacArchive(baseUrl: string, mirror = false) {
       const read = commitReader(object, date, signal);
       return Promise.all(feeds.map(async feed => {
         const file = await committedFile(object, feed, date, read);
-        return file && {...file, table: feed.feed_type};
+        return file && {...file, table: feed.feed_type, feedKey: feed.base64url};
       }));
     },
   };

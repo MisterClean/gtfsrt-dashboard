@@ -12,10 +12,13 @@ const server = createServer(async (request, response) => {
   if (url.pathname === '/' || url.pathname === '/gtfsrt-dashboard') {
     response.writeHead(302, {...securityHeaders, Location: base + url.search}).end(); return;
   }
+  if (url.pathname === base + 'archive') {
+    response.writeHead(308, {...securityHeaders, Location: base + 'archive/' + url.search}).end(); return;
+  }
   try {
     if (!['GET', 'HEAD'].includes(request.method) || !url.pathname.startsWith(base)) throw new Error('Not found');
     const pathname = decodeURIComponent(url.pathname.slice(base.length));
-    const path = resolve(root, pathname || 'index.html');
+    const path = resolve(root, pathname === 'archive/' ? 'archive/index.html' : pathname || 'index.html');
     if (!path.startsWith(root + sep)) throw new Error('Outside release');
     const body = await readFile(path);
     response.writeHead(200, {...securityHeaders, 'Content-Type': mime[extname(path)] || 'application/octet-stream', 'Content-Length': body.length, 'Cache-Control': 'no-cache'});
