@@ -4,13 +4,18 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title>Transit Almanac Archive</title>
-    <meta name="description" content="Browse and download daily GTFS-Realtime Parquet files from the Transit Almanac archive." />
+    <title>GTFS-Realtime archive · Transit Almanac</title>
+    <meta name="description" content="Explore historical vehicle positions, trip updates and service alerts in Transit Almanac. Find daily Parquet files and query them with curl or DuckDB." />
     <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
   </head>
   <body>
     <div id="app"></div>
-    <noscript><p>Enable JavaScript to browse daily files, or <a href="../archives/gtfsrt-archive/compat/v1/inventory.json">read the JSON inventory</a>.</p></noscript>
+    <noscript>
+      <h1>Transit Almanac GTFS-Realtime archive</h1>
+      <p>Browse daily vehicle positions, trip updates and service alerts in the <a href="https://data.transitalmanac.app/compat/v1/inventory.json">public feed inventory</a>. Each agency-day manifest lists the Parquet paths under <code>files[].path</code>.</p>
+      <p><code>curl -fsSL 'https://data.transitalmanac.app/compat/v1/commits/agency=santa-cruz/date=2026-11-24/manifest.json'</code></p>
+      <p>Append a listed path to <code>https://data.transitalmanac.app/</code> to download it or pass its URL to DuckDB’s <code>read_parquet()</code>. Enable JavaScript to use the file finder and browser app.</p>
+    </noscript>
     <script type="module" src="/src/archive-main.ts"></script>
   </body>
 </html>
