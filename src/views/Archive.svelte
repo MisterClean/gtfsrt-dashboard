@@ -24,8 +24,7 @@
   let tool = $state<'curl' | 'sql'>('curl');
 
   const agency = $derived(agencies.find(item => item.id === agencyId));
-  const positionFeed = $derived(agency?.feeds.find(feed => feed.feed_type === 'vehicle_positions'));
-  const dashboardLink = $derived(positionFeed && `${sourceLink}&${new URLSearchParams({feed: positionFeed.base64url})}`);
+  const positionFeeds = $derived(agency?.feeds.filter(feed => feed.feed_type === 'vehicle_positions') ?? []);
   const totalFeeds = $derived(agencies.reduce((count, item) => count + item.feeds.length, 0));
 
   onMount(() => {
@@ -178,7 +177,8 @@
           {#if result.files.length}
             <ul class="downloads" aria-label={`Published files for ${date}`}>
               {#each result.files as file (file.url)}
-                {@const label = fileLabels[file.table as ArchiveExample['table']]}
+                {@const system = agency?.feeds.find(feed => feed.base64url === file.feedKey)?.system_name}
+                {@const label = `${fileLabels[file.table as ArchiveExample['table']]}${system ? ` · ${system}` : ''}`}
                 <li>
                   <div><strong>{label}</strong>
                     <small>{file.bytes !== undefined ? bytes(file.bytes) : ''}{file.rows !== undefined ? ` · ${file.rows.toLocaleString('en-US')} rows` : ''}</small>
@@ -205,7 +205,11 @@
         <li>Open <strong>Speed map</strong> to see where vehicles slowed. <strong>Data &amp; methods</strong> shows coverage and which schedule matched.</li>
       </ol>
       <p class="browser-note">DuckDB and Rust run as WebAssembly on your device. When a schedule matches, you can compare observed and scheduled service. GPS speeds are available even without a match. Finished days are saved in this browser.</p>
-      {#if dashboardLink && agency}<a class="text-action" href={dashboardLink}>Open {agency.name} in the app</a>{/if}
+      {#each positionFeeds as feed (feed.base64url)}
+        <a class="text-action" href={`${sourceLink}&${new URLSearchParams({feed: feed.base64url})}`}>
+          Open {agency?.name}{feed.system_name ? ` · ${feed.system_name}` : ''} in the app
+        </a>
+      {/each}
     </section>
   </div>
 
@@ -283,7 +287,7 @@
   .steps li::marker { color: var(--muted); font-weight: 650; font-variant-numeric: tabular-nums; }
   .repo-access { color: var(--muted); font-size: .875rem; }
   .browser-note { margin-block: 14px 8px; color: var(--muted); font-size: .9375rem; }
-  .browser > a { font-size: .9375rem; }
+  .browser > a { display: block; margin-top: 8px; font-size: .9375rem; }
   .publication { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); }
   .providers h3 { font-size: 1.125rem; }
   .providers p { font-size: .9375rem; }
