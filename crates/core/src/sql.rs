@@ -113,6 +113,15 @@ fn table_query(
 /// The columns each schedule table needs. Everything in the archive's schedule
 /// tables is stored as text, so casts here also validate.
 pub fn schedule_query(table: &str, columns: &[String], alias: &str) -> Result<String, String> {
+    schedule_query_with_headsigns(table, columns, alias, false)
+}
+
+pub fn schedule_query_with_headsigns(
+    table: &str,
+    columns: &[String],
+    alias: &str,
+    stop_headsigns: bool,
+) -> Result<String, String> {
     match table {
         "agency" => table_query(columns, alias, &[("agency_timezone", "VARCHAR")], ""),
         "routes" => table_query(
@@ -173,8 +182,16 @@ pub fn schedule_query(table: &str, columns: &[String], alias: &str) -> Result<St
             } else {
                 "CAST(-1 AS TINYINT)"
             };
+            let headsign = if stop_headsigns {
+                format!(
+                    ", {} AS stop_headsign",
+                    column(&names, "stop_headsign", "VARCHAR")
+                )
+            } else {
+                String::new()
+            };
             Ok(format!(
-                "SELECT {trip} AS trip_id, {stop} AS stop_id, COALESCE({sequence}, 0) AS stop_sequence, {arrival} AS arrival_time, {departure} AS departure_time, {timepoint} AS timepoint FROM read_parquet({alias})",
+                "SELECT {trip} AS trip_id, {stop} AS stop_id, COALESCE({sequence}, 0) AS stop_sequence, {arrival} AS arrival_time, {departure} AS departure_time, {timepoint} AS timepoint{headsign} FROM read_parquet({alias})",
                 trip = column(&names, "trip_id", "VARCHAR"),
                 stop = column(&names, "stop_id", "VARCHAR"),
                 sequence = column(&names, "stop_sequence", "INTEGER"),

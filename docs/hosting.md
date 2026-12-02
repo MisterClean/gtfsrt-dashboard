@@ -30,6 +30,10 @@ are absent, and Parquet GET requests return 206 for byte ranges. Analyze a
 service day with a published schedule. Keep the B2 bucket and reader private,
 with the reader key scoped to read access under `compat/v1/`.
 
+### CTA position source
+
+Chicago Transit Alerts is a built-in public source. The browser reads `https://data.chicagotransitalerts.app/positions/` directly and reads CTA timetables from the existing Almanac mirror. This source requires no CTA API key or dashboard environment variable. Verify a bus day with a schedule match and a rail day with a GPS-only method after changing either archive adapter.
+
 ## Register additional archives
 
 Serve `archive-sources.json` beside `index.html`. The shipped file is an empty list. Add one entry per compatible archive with a stable ID and a display label. Set `timezones` to the agencies' IANA time zones from GTFS `agency.txt` where available.
@@ -86,7 +90,7 @@ The current B2 archive stores original GTFS ZIPs. For schedule-based reports, pu
        add_header X-Frame-Options "DENY" always;
        add_header Referrer-Policy "no-referrer" always;
        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
-       add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://storage.googleapis.com/parquet.gtfsrt.io/ https://tiles.openfreemap.org https://data.transitalmanac.app/compat/v1/; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'" always;
+       add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://storage.googleapis.com/parquet.gtfsrt.io/ https://tiles.openfreemap.org https://data.transitalmanac.app/compat/v1/ https://data.chicagotransitalerts.app/positions/; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'" always;
        add_header Cache-Control "public, no-cache, no-transform" always;
    }
    ```

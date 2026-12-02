@@ -13,6 +13,7 @@
 
   const days = $derived(app.quality?.days ?? []);
   const feed = $derived(app.feed);
+  const positionTimezone = $derived(app.source?.positionTimezone);
 
   /** How the days on screen were measured, grouped, so a mix of methods is stated rather than averaged over. */
   const methodGroups = $derived.by(() => {
@@ -34,16 +35,19 @@
 
   /** Versions from the results themselves, so days restored from cache are listed too. */
   const versions = $derived.by(() => {
-    const byKey = new Map<string, number[]>();
+    const byKey = new Map<string, {key: string; dates: number[]; record: typeof app.schedules[number] | null}>();
     for (const day of days) {
-      const list = byKey.get(day.digest) ?? [];
-      list.push(dateNumber(day.date));
-      byKey.set(day.digest, list);
+      const record = app.schedules.find(schedule => schedule.key === day.digest) ?? null;
+      if (positionTimezone && day.digest.startsWith('gps|') && !record) continue;
+      const key = record?.routeLabelsDigest ?? day.digest;
+      const item = byKey.get(key) ?? {key, dates: [], record};
+      item.dates.push(dateNumber(day.date));
+      byKey.set(key, item);
     }
     for (const schedule of app.schedules) {
-      if (!byKey.has(schedule.key)) byKey.set(schedule.key, []);
+      if (!schedule.routeLabelsDigest && !byKey.has(schedule.key)) byKey.set(schedule.key, {key: schedule.key, dates: [], record: schedule});
     }
-    return [...byKey].map(([key, dates]) => ({key, dates, record: app.schedules.find(s => s.key === key) ?? null}));
+    return [...byKey.values()];
   });
   const anyWithoutRecord = $derived(versions.some(version => !version.record));
 
@@ -91,7 +95,7 @@
     const selection = app.selection();
     const payload = {
       generated_at: new Date().toISOString(),
-      source: {id: app.sourceId, label: app.source?.label ?? app.sourceId},
+      source: {id: app.sourceId, label: app.source?.label ?? app.sourceId, position_timezone: positionTimezone ?? 'UTC'},
       feed: feed && {
         base64url: feed.base64url,
         agency_id: feed.agency_id,
@@ -99,6 +103,7 @@
         system_id: feed.system_id,
         system_name: feed.system_name,
         catalog_range: [feed.date_min, feed.date_max],
+        schedule_url: feed.schedule_url,
       },
       service_days: app.loadedDates.map(isoDate),
       metric_version: app.quality?.metric_version ?? null,
@@ -106,7 +111,8 @@
       selection,
       thresholds: THRESHOLDS,
       schedules: versions.map(version => ({
-        digest: version.key,
+        digest: version.record?.routeLabelsDigest ?? version.key,
+        use: version.record?.routeLabelsDigest ? 'route_labels' : 'analysis',
         days: version.dates.map(isoDate),
         retrieved: version.record?.retrieved ?? null,
         published_before: version.record?.published_before ?? null,
@@ -150,6 +156,7 @@
         {/if}
         <div><dt>In the archive</dt><dd>{dateLabel(feed.date_min, {month: 'short', day: 'numeric', year: 'numeric'})} to {dateLabel(feed.date_max, {month: 'short', day: 'numeric', year: 'numeric'})} · {int(feed.total_records)} rows · {bytes(feed.total_bytes)}</dd></div>
         <div><dt>Source</dt><dd>{#if app.source?.website}<a href={app.source.website} target="_blank" rel="noopener noreferrer">{app.source.label}</a>{:else}{app.source?.label ?? app.sourceId}{/if} · vehicle positions</dd></div>
+        {#if positionTimezone && feed.schedule_url}<div><dt>Scheduled service</dt><dd>CTA GTFS via the Transit Almanac archive</dd></div>{/if}
         {#if app.quality}<div><dt>Calculation version</dt><dd>{app.quality.metric_version}</dd></div>{/if}
         {#if app.result?.engineVersion}<div><dt>Query engine</dt><dd>DuckDB {app.result.engineVersion} in this browser</dd></div>{/if}
       </dl>
@@ -174,7 +181,7 @@
           <tbody>
             {#each versions as version}
               <tr>
-                <td class="left"><code title={version.key}>{shortDigest(version.key)}</code></td>
+                <td class="left"><code title={version.record?.routeLabelsDigest ?? version.key}>{shortDigest(version.record?.routeLabelsDigest ?? version.key)}</code>{#if version.record?.routeLabelsDigest}<span class="dim"> · route labels</span>{/if}</td>
                 <td class="left">{version.dates.length ? `${datesLabel(version.dates)} · ${plural(version.dates.length, 'day')}` : 'Being read'}</td>
                 <td class="left">{version.record ? version.record.retrieved.map(retrievedDate).join(', ') : 'Not recorded'}</td>
                 <td class="left">{#if !version.record}Not recorded{:else if version.record.published_before}Yes{:else}<span class="flag">No, captured later</span>{/if}</td>
@@ -198,7 +205,7 @@
           <caption class="sr-only">Archive files read in this session</caption>
           <thead>
             <tr>
-              <th class="left" scope="col">UTC file</th>
+              <th class="left" scope="col">{positionTimezone ? 'Local file date' : 'UTC file'}</th>
               <th class="left" scope="col">Status</th>
               <th scope="col">Object size</th>
               <th scope="col">Rows read</th>
@@ -220,7 +227,11 @@
           </tbody>
         </table>
       </div>
-      <p class="note">{bytes(totalRead)} of objects in total. Downloads are usually smaller, because only the footer and the needed columns and hours are requested. A missing file means the archive has nothing for that date, not that no service ran.</p>
+      {#if positionTimezone}
+        <p class="note">Downloaded and verified {bytes(totalRead)} of position files. Each file covers one calendar date in {positionTimezone}. An overnight service day can use two files.</p>
+      {:else}
+        <p class="note">{bytes(totalRead)} of objects in total. Downloads are usually smaller, because only the footer and the needed columns and hours are requested. A missing file means the archive has nothing for that date, not that no service ran.</p>
+      {/if}
     {:else if app.hasResults}
       <p class="note">None. These days were restored from results already saved on this device, so nothing was downloaded this time.</p>
     {:else}
@@ -282,7 +293,7 @@
         <p class="note">DuckDB runs this in this browser, directly against the archive’s Parquet object. Rust then does the map-matching and rollups on the returned columns.</p>
       </div>
       {#if queries.length > 1}
-        <label class="field">UTC file
+        <label class="field">{positionTimezone ? 'Local file date' : 'UTC file'}
           <select class="input" value={shownRead?.date} onchange={event => (chosenRead = event.currentTarget.value)}>
             {#each queries as read}<option value={read.date}>{read.date}</option>{/each}
           </select>
@@ -292,7 +303,7 @@
     {#if shownRead}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <pre class="sql" tabindex="0" role="region" aria-label="The SQL query for this archive file"><code>{shownRead.sql}</code></pre>
-      <p class="note"><code>{shownRead.sql.match(/read_parquet\('([^']+)'\)/)?.[1] ?? 'The file'}</code> is registered to <a href={shownRead.url} target="_blank" rel="noopener noreferrer">this object</a>. Fixed templates build the query in <code>crates/core/src/sql.rs</code>, and columns an older file lacks become typed nulls.</p>
+      <p class="note"><code>{shownRead.sql.match(/read_parquet\('([^']+)'\)/)?.[1] ?? 'The file'}</code> is registered to <a href={shownRead.url} target="_blank" rel="noopener noreferrer">this object</a>. The query comes from a fixed template in <code>{positionTimezone ? 'src/engine/cta-positions.ts' : 'crates/core/src/sql.rs'}</code>.</p>
     {:else}
       <p class="note">No query ran in this session{app.hasResults ? ', because these days came from results saved on this device' : ''}. Analyzing a new day shows its exact query here. The templates are in <a href="https://github.com/MisterClean/gtfsrt-dashboard/blob/main/crates/core/src/sql.rs" target="_blank" rel="noopener noreferrer">crates/core/src/sql.rs</a>.</p>
     {/if}

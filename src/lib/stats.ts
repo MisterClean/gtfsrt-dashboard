@@ -12,7 +12,7 @@ export const SOLID_EVENTS = 100;
 export const MIN_DAYS_FOR_INTERVAL = 5;
 /** An hour has real service when it carries at least this share of the median operating hour. */
 export const SERVICE_HOUR_SHARE = 0.5;
-/** Share of realtime trip IDs that must match the schedule for on-time and trip metrics to show at all. */
+/** Share of realtime position reports that must match scheduled trips for on-time and trip metrics to show at all. */
 export const MIN_MATCH_TO_SHOW = 0.25;
 /** At or above this match rate nothing is flagged. Mirrors NOTE_TRIP_MATCH in the worker. */
 export const FULL_MATCH = 0.8;
@@ -74,7 +74,7 @@ export type ScheduleMode = 'full' | 'partial' | 'suppressed' | 'gps';
 
 export interface Coverage {
   mode: ScheduleMode;
-  /** Lowest share of realtime trip IDs matching the schedule on any day, when the app reported one. */
+  /** Lowest share of realtime position reports matching a scheduled trip on any day, when the app reported one. */
   matchRate: number | null;
   /** Days with speeds only because no schedule could be joined. */
   gpsDays: number;
@@ -109,13 +109,13 @@ export function coverageNote(c: Coverage): string | null {
   const rate = c.matchRate === null ? '' : `${Math.round(c.matchRate * 100)}%`;
   switch (c.mode) {
     case 'gps':
-      return 'No schedule could be joined to the feed for these days, so only GPS speeds are shown.';
+      return 'GPS speeds are available for these days. The observations could not be matched to scheduled trips.';
     case 'suppressed':
-      return `Only ${rate} of realtime trip IDs match the schedule, below the ${Math.round(MIN_MATCH_TO_SHOW * 100)}% needed. On-time, trip and headway figures are withheld because a subset this small is not representative. Speeds are unaffected.`;
+      return `Only ${rate} of realtime observations match scheduled trips, below the ${Math.round(MIN_MATCH_TO_SHOW * 100)}% needed. On-time, trip and headway figures are withheld because a subset this small is not representative. Speeds are unaffected.`;
     case 'partial':
       return c.gpsDays > 0
-        ? `${c.gpsDays} of ${c.days} days had no schedule, so on-time and trip figures cover only the others.`
-        : `Partial: only ${rate} of realtime trip IDs match the schedule, so on-time and trip figures describe the matched trips only.`;
+        ? `${c.gpsDays} of ${c.days} days use GPS-only measurement. On-time and trip figures cover the days with schedule matches.`
+        : `Partial: only ${rate} of realtime observations match scheduled trips, so on-time and trip figures describe the matched trips only.`;
     default:
       return null;
   }

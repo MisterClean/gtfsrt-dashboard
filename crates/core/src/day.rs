@@ -98,6 +98,33 @@ pub fn process_day(
     coverage: &Coverage,
     notes: &[String],
 ) -> Result<DayResult, String> {
+    process_day_with_options(
+        schedule,
+        buffer,
+        date,
+        clock,
+        coverage,
+        notes,
+        DayOptions::default(),
+    )
+}
+
+/// A source may resolve its own trip descriptors against the schedule.
+#[derive(Default)]
+pub struct DayOptions<'a> {
+    pub descriptor_matches: Option<&'a [Option<u32>]>,
+    pub reduced_polling: bool,
+}
+
+pub fn process_day_with_options(
+    schedule: &Schedule,
+    buffer: &mut RtBuffer,
+    date: ServiceDate,
+    clock: &Clock,
+    coverage: &Coverage,
+    notes: &[String],
+    options: DayOptions<'_>,
+) -> Result<DayResult, String> {
     let origin = clock
         .service_origin(date)
         .ok_or_else(|| format!("{date} is outside the supported calendar."))?;
@@ -110,9 +137,13 @@ pub fn process_day(
     let scheduled_at_stops = add_schedule_totals(schedule, date, &mut acc, &mut quality);
     add_input_counts(buffer, origin, &mut quality);
 
-    let trip_of: Vec<Option<u32>> = (0..buffer.trips.len() as u32)
-        .map(|id| schedule.trip_lookup.get(buffer.trips.get(id)).copied())
-        .collect();
+    let direct_matches: Vec<Option<u32>> = if options.descriptor_matches.is_none() {
+        (0..buffer.trips.len() as u32)
+            .map(|id| schedule.trip_lookup.get(buffer.trips.get(id)).copied())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     sort_and_dedup(&mut buffer.fixes);
     // The buffer also holds neighbouring days. Count only the hours this day owns,
@@ -129,8 +160,13 @@ pub fn process_day(
     let mut passes: Vec<Pass> = Vec::new();
 
     for run in runs(&buffer.fixes) {
-        let descriptor = buffer.descriptors[run[0].descriptor as usize];
-        let Some(trip_index) = trip_of[descriptor.trip as usize] else {
+        let descriptor_index = run[0].descriptor as usize;
+        let descriptor = buffer.descriptors[descriptor_index];
+        let matched = match options.descriptor_matches {
+            Some(matches) => matches.get(descriptor_index).copied().flatten(),
+            None => direct_matches[descriptor.trip as usize],
+        };
+        let Some(trip_index) = matched else {
             quality.fixes_trip_unmatched += run.iter().filter(|fix| owned(fix)).count() as u64;
             continue;
         };
@@ -185,7 +221,7 @@ pub fn process_day(
     });
     let status = if quality.rows == 0 {
         DayStatus::NoData
-    } else if gaps.is_empty() {
+    } else if gaps.is_empty() && !options.reduced_polling {
         DayStatus::Complete
     } else {
         DayStatus::Partial

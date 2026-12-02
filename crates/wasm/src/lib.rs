@@ -6,11 +6,12 @@
 #![cfg(target_arch = "wasm32")]
 
 use js_sys::{Float64Array, Object, Reflect, Uint8Array};
+use transit_core::cta::bus_trip_matches;
 use transit_core::cube::{
     self, CachedSchedule, Coverage, DayCube, DayStatus, METRIC_VERSION, StopEvent,
 };
-use transit_core::day::process_day;
-use transit_core::gps::process_gps_day;
+use transit_core::day::{DayOptions, process_day, process_day_with_options};
+use transit_core::gps::{GpsOptions, process_gps_day, process_gps_day_with_options};
 use transit_core::library::Library;
 use transit_core::report::{self, Merged, Selection};
 use transit_core::rt::{RawFix, RtBuffer};
@@ -363,14 +364,39 @@ impl Engine {
         Ok(())
     }
 
+    #[wasm_bindgen(js_name = pushStopHeadsigns)]
+    pub fn push_stop_headsigns(
+        &mut self,
+        trip_offsets: &[i32],
+        trip_bytes: &[u8],
+        sequence: &[i32],
+        headsign_offsets: &[i32],
+        headsign_bytes: &[u8],
+    ) -> Result<(), JsError> {
+        check_lengths(
+            sequence.len(),
+            &[
+                trip_offsets.len().saturating_sub(1),
+                headsign_offsets.len().saturating_sub(1),
+            ],
+        )?;
+        let trip = TextColumn::new(trip_offsets, trip_bytes);
+        let headsign = TextColumn::new(headsign_offsets, headsign_bytes);
+        let builder = self.builder()?;
+        for (row, sequence) in sequence.iter().copied().enumerate() {
+            builder.add_trip_stop_headsign(trip.text(row), sequence, headsign.text(row));
+        }
+        Ok(())
+    }
+
     /// Compiles the schedule and returns its metadata for the local cache.
     #[wasm_bindgen(js_name = finishSchedule)]
-    pub fn finish_schedule(&mut self) -> Result<Vec<u8>, JsError> {
+    pub fn finish_schedule(&mut self, route_type: Option<i32>) -> Result<Vec<u8>, JsError> {
         let builder = self
             .builder
             .take()
             .ok_or_else(|| error("No schedule is being built."))?;
-        let schedule = builder.build().map_err(error)?;
+        let schedule = builder.build_for_route_type(route_type).map_err(error)?;
         let meta = schedule.meta();
         self.library.add_schedule(&meta);
         self.merged = None;
@@ -440,6 +466,7 @@ impl Engine {
         start_date_bytes: &[u8],
         start_time_offsets: &[i32],
         start_time_bytes: &[u8],
+        approximate: Option<Vec<i8>>,
     ) -> Result<(), JsError> {
         check_lengths(
             fetch.len(),
@@ -456,13 +483,16 @@ impl Engine {
                 start_time_offsets.len().saturating_sub(1),
             ],
         )?;
+        if let Some(approximate) = approximate.as_ref() {
+            check_lengths(fetch.len(), &[approximate.len()])?;
+        }
         let trip = TextColumn::new(trip_offsets, trip_bytes);
         let vehicle = TextColumn::new(vehicle_offsets, vehicle_bytes);
         let route = TextColumn::new(route_offsets, route_bytes);
         let start_date = TextColumn::new(start_date_offsets, start_date_bytes);
         let start_time = TextColumn::new(start_time_offsets, start_time_bytes);
         for row in 0..fetch.len() {
-            self.buffer.push(RawFix {
+            let fix = RawFix {
                 fetch: fetch[row],
                 timestamp: timestamp[row],
                 lat: lat[row],
@@ -474,7 +504,12 @@ impl Engine {
                 start_time: start_time.get(row),
                 occupancy: occupancy[row],
                 differential: differential[row] == 1,
-            });
+            };
+            if let Some(approximate) = approximate.as_ref() {
+                self.buffer.push_position(fix, approximate[row] == 1);
+            } else {
+                self.buffer.push(fix);
+            }
         }
         Ok(())
     }
@@ -486,10 +521,27 @@ impl Engine {
 
     /// Fraction of buffered fixes whose trip ID exists in the compiled schedule.
     #[wasm_bindgen(js_name = tripMatchRate)]
-    pub fn trip_match_rate(&self, digest: &str) -> f64 {
+    pub fn trip_match_rate(&self, digest: &str, cta_bus_date: Option<u32>) -> f64 {
         let Some(schedule) = self.schedules.iter().find(|s| s.digest == digest) else {
             return 0.0;
         };
+        if let Some(date) = cta_bus_date {
+            let matches = bus_trip_matches(schedule, &self.buffer, ServiceDate(date));
+            let mut total = 0;
+            let mut matched = 0;
+            for fix in &self.buffer.fixes {
+                let index = fix.descriptor as usize;
+                if self.buffer.descriptors[index].start_date == date {
+                    total += 1;
+                    matched += usize::from(matches[index].is_some());
+                }
+            }
+            return if total == 0 {
+                0.0
+            } else {
+                matched as f64 / total as f64
+            };
+        }
         let matched: Vec<bool> = (0..self.buffer.trips.len() as u32)
             .map(|id| schedule.trip_lookup.contains_key(self.buffer.trips.get(id)))
             .collect();
@@ -523,6 +575,7 @@ impl Engine {
         read_through: f64,
         missing: &str,
         notes: &str,
+        cta_bus_reduced_polling: Option<bool>,
     ) -> Result<Object, JsError> {
         let schedule = self
             .schedules
@@ -530,14 +583,31 @@ impl Engine {
             .find(|s| s.digest == digest)
             .ok_or_else(|| error("The schedule for this day is not loaded."))?;
         let (coverage, notes) = coverage_and_notes(read_through, missing, notes)?;
-        let result = process_day(
-            schedule,
-            &mut self.buffer,
-            ServiceDate(date),
-            &self.clock,
-            &coverage,
-            &notes,
-        )
+        let date = ServiceDate(date);
+        let result = if let Some(reduced_polling) = cta_bus_reduced_polling {
+            let matches = bus_trip_matches(schedule, &self.buffer, date);
+            process_day_with_options(
+                schedule,
+                &mut self.buffer,
+                date,
+                &self.clock,
+                &coverage,
+                &notes,
+                DayOptions {
+                    descriptor_matches: Some(&matches),
+                    reduced_polling,
+                },
+            )
+        } else {
+            process_day(
+                schedule,
+                &mut self.buffer,
+                date,
+                &self.clock,
+                &coverage,
+                &notes,
+            )
+        }
         .map_err(error)?;
         let output = Object::new();
         set(&output, "status", &status_name(result.cube.status).into())?;
@@ -571,21 +641,63 @@ impl Engine {
         read_through: f64,
         missing: &str,
         notes: &str,
+        options: Option<String>,
     ) -> Result<Object, JsError> {
-        let known = self
-            .schedules
-            .last()
-            .map(|schedule| schedule.routes.clone())
+        #[derive(serde::Deserialize, Default)]
+        struct Options {
+            route_type: Option<i32>,
+            routes: Option<Vec<RouteMeta>>,
+            schedule: Option<String>,
+            outages: Vec<(i64, i64)>,
+            reduced_polling: bool,
+        }
+        let customized = options.is_some();
+        let options: Options = match options {
+            Some(options) => {
+                serde_json::from_str(&options).map_err(|error| JsError::new(&error.to_string()))?
+            }
+            None => Options::default(),
+        };
+        let known = options
+            .routes
+            .as_deref()
+            .or_else(|| {
+                let schedule = match options.schedule {
+                    Some(key) => self
+                        .schedules
+                        .iter()
+                        .find(|schedule| schedule.digest == key),
+                    None => self.schedules.last(),
+                };
+                schedule.map(|schedule| schedule.routes.as_slice())
+            })
             .unwrap_or_default();
         let (coverage, notes) = coverage_and_notes(read_through, missing, notes)?;
-        let day = process_gps_day(
-            &mut self.buffer,
-            &known,
-            ServiceDate(date),
-            &self.clock,
-            &coverage,
-            &notes,
-        )
+        let date = ServiceDate(date);
+        let day = if customized {
+            process_gps_day_with_options(
+                &mut self.buffer,
+                known,
+                date,
+                &self.clock,
+                &coverage,
+                &notes,
+                GpsOptions {
+                    route_type: options.route_type,
+                    outages: &options.outages,
+                    reduced_polling: options.reduced_polling,
+                },
+            )
+        } else {
+            process_gps_day(
+                &mut self.buffer,
+                known,
+                date,
+                &self.clock,
+                &coverage,
+                &notes,
+            )
+        }
         .map_err(error)?;
         let output = Object::new();
         set(&output, "status", &status_name(day.cube.status).into())?;
@@ -761,13 +873,28 @@ impl Engine {
 
     // ---- Planning -----------------------------------------------------------
 
-    /// The UTC partitions needed for `dates` (a JSON array of `YYYYMMDD`).
+    /// The archive partitions needed for `dates` (a JSON array of `YYYYMMDD`).
     #[wasm_bindgen(js_name = planRead)]
-    pub fn plan_read(&self, dates: &str, archive_max: &str) -> Result<String, JsError> {
+    pub fn plan_read(
+        &self,
+        dates: &str,
+        archive_max: &str,
+        local: bool,
+    ) -> Result<String, JsError> {
         let dates: Vec<u32> =
             serde_json::from_str(dates).map_err(|e| error(format!("Invalid dates: {e}")))?;
-        let plan =
-            plan::plan_read(&dates, &self.clock, ServiceDate::parse(archive_max)).map_err(error)?;
+        let archive_max = ServiceDate::parse(archive_max);
+        let plan = if local {
+            plan::plan_read_with_partitions(
+                &dates,
+                &self.clock,
+                archive_max,
+                plan::Partitions::Local,
+            )
+        } else {
+            plan::plan_read(&dates, &self.clock, archive_max)
+        }
+        .map_err(error)?;
         Self::json(&plan)
     }
 
@@ -824,5 +951,12 @@ impl Engine {
         let columns: Vec<String> =
             serde_json::from_str(columns).map_err(|e| error(format!("Invalid columns: {e}")))?;
         sql::schedule_query(table, &columns, alias).map_err(error)
+    }
+
+    #[wasm_bindgen(js_name = stopTimesWithHeadsignsQuery)]
+    pub fn stop_times_with_headsigns_query(columns: &str, alias: &str) -> Result<String, JsError> {
+        let columns: Vec<String> =
+            serde_json::from_str(columns).map_err(|e| error(format!("Invalid columns: {e}")))?;
+        sql::schedule_query_with_headsigns("stop_times", &columns, alias, true).map_err(error)
     }
 }

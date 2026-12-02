@@ -1,13 +1,14 @@
 // Applied to the page AND worker responses, because workers do not inherit a
-// page's policy. The only remote hosts are the public transit archive and the
-// optional basemap. Production hosting needs these same headers; see docs/hosting.md.
+// page's policy. Production hosting needs these same headers; see docs/hosting.md.
+import {ALMANAC_R2, ARCHIVE, CHICAGO_POSITIONS} from '../src/engine/contracts.js';
+
 export const contentSecurityPolicy = [
   "default-src 'none'",
   "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self'",
   "font-src 'self'",
   "img-src 'self' data: blob:",
-  "connect-src 'self' https://storage.googleapis.com/parquet.gtfsrt.io/ https://tiles.openfreemap.org https://data.transitalmanac.app/compat/v1/",
+  `connect-src 'self' ${ARCHIVE} https://tiles.openfreemap.org ${ALMANAC_R2} ${CHICAGO_POSITIONS}`,
   "worker-src 'self' blob:",
   "base-uri 'none'",
   "form-action 'none'",

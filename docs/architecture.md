@@ -2,7 +2,7 @@
 
 Transit Almanac is a static web application. Each visitor's browser downloads the app, reads files from the selected archive, and does all of the analysis on their own device.
 
-The default source is the public gtfsrt.io archive. An operator can also serve authorized archive files under the app's origin. Each visitor brings their own compute in either setup.
+The default source is the public gtfsrt.io archive. The agency picker also includes CTA bus and rail from Chicago Transit Alerts. An operator can serve additional authorized archive files under the app's origin.
 
 ```mermaid
 flowchart TB
@@ -134,7 +134,7 @@ Rules that follow from them:
 
 ## Source contracts
 
-The engine worker calls the selected source adapter to discover feeds, resolve UTC vehicle-position partitions, and find optional schedule tables. The Rust planner produces time windows and relative schedule paths. The DuckDB projection and Rust analytics consume the same data contract for every compatible archive.
+The engine worker calls the selected source adapter to discover feeds, resolve calendar partitions and find schedule tables. The Rust planner produces time windows and relative schedule paths. Source-specific DuckDB projections feed the same position columns into the Rust analytics engine.
 
 The default source follows the [gtfsrt.io published-artifact contract](https://github.com/JarvusInnovations/gtfs-realtime-archiver/blob/main/specs/behaviors/published-artifacts.md).
 
@@ -149,6 +149,10 @@ The default source follows the [gtfsrt.io published-artifact contract](https://g
 The public adapter uses Google Storage. The custom `parquet.gtfsrt.io` hostname fails HTTPS validation. [The feasibility decision](feasibility.md) records the DuckDB settings the pinned build needs.
 
 The committed archive adapter uses the same inventory and vehicle-position schemas. It reads `compat/v1/commits/agency={id}/date={UTC}/manifest.json` and pins the referenced generation for each UTC partition in a run. A missing commit or a commit without that feed contributes a coverage gap. On the first partition, coverage before the earliest observed poll is treated as unknown. HTTP access errors surface as failures with retry. See [hosting](hosting.md#register-additional-archives) for configuring this adapter and optional schedule tables.
+
+The [Chicago Transit Alerts source](https://chicagotransitalerts.app/subscribe/#use-the-data) publishes a position index, an immutable manifest and content-addressed Parquet files per mode and local calendar date in `America/Chicago`. The planner uses local midnights, including 23- and 25-hour dates. The browser downloads each selected position file in full and checks its size and SHA-256 before DuckDB reads it. A run keeps the same manifest throughout, including the publisher's outage and reduced-polling notes. Saved results can be reused when their position hashes, gap metadata and schedule choice still match.
+
+Both CTA feeds resolve timetables through the existing Almanac schedule catalog using the [canonical CTA GTFS URL](https://www.transitchicago.com/downloads/sch_data/google_transit.zip). The bus adapter matches tracker descriptors against active trips in each day's selected schedule. The rail adapter reads just the route metadata, since Train Tracker run numbers cannot be joined directly to scheduled trip IDs.
 
 ## Code map
 

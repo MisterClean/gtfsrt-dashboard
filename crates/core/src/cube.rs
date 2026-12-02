@@ -279,7 +279,7 @@ pub enum DayStatus {
 pub struct Coverage {
     /// Everything up to this epoch has been read, unless listed in `missing`.
     pub read_through: i64,
-    /// Epoch spans of archive files that don't exist.
+    /// Epoch spans with no archived position reports.
     pub missing: Vec<(i64, i64)>,
 }
 
@@ -305,7 +305,7 @@ impl Coverage {
         spans.sort_unstable();
         for (from, to) in spans {
             notes.push(format!(
-                "{date}: the archive has no file for {} to {}, so those hours are missing. This day isn't saved, and will be read again next time.",
+                "{date}: archive coverage is missing from {} to {}. This day isn't saved, and will be read again next time.",
                 clock_label(from - origin),
                 clock_label(to - origin),
             ));

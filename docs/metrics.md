@@ -51,6 +51,12 @@ These match the CTA scorecard. Peak means the morning and evening peaks together
 
 For each service date, the app chooses the most recently retrieved version whose advertised dates cover the day and which was retrieved on or before it. Missing feed dates count as open-ended. If only a later capture covers the day, the earliest such capture is used and flagged. When an agency publishes several schedule sources, a version is chosen from each. If any source has no covering version, the day falls back to GPS speeds, and the app says so.
 
+### CTA Bus Tracker and Train Tracker
+
+Chicago Transit Alerts publishes daily position files in Chicago local time. CTA bus observations report a service date, exact scheduled start and a tracker pattern number. The app matches an observation to a unique active bus trip on the same date and route with the same first scheduled departure and pattern. For an unfamiliar pattern number, a unique match on the reported destination and the schedule's first or last stop headsign can corroborate that departure. Ambiguous matches are excluded. Data & methods identifies the inference and whether the archived timetable was captured later.
+
+CTA rail reports GPS speeds by route. It uses the Train Tracker prediction timestamp when it is available, with poll time as the fallback. Station-estimated coordinates break a train trajectory, and neither adjacent interval contributes to speeds. Route names and types come from CTA GTFS when a covering schedule exists. Known intervals of missing or reduced polling are shown in coverage notes.
+
 ### Patterns
 
 Trips with the same shape, route, direction and stop list form one pattern. A trip with no shape gets a straight-line path through its stops, which is marked as synthetic. Blank stop times are interpolated by distance between the known times either side.

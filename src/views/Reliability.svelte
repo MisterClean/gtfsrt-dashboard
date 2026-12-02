@@ -15,7 +15,7 @@
   const coverage = $derived(coverageOf(app.overview));
   const withheld = $derived(scheduleSuppressed(coverage));
   const caveat = $derived(coverageNote(coverage));
-  const matchText = $derived(coverage.matchRate === null ? '' : `${Math.round(coverage.matchRate * 100)}% trip-ID match`);
+  const matchText = $derived(coverage.matchRate === null ? '' : `${Math.round(coverage.matchRate * 100)}% schedule match`);
 
   const EARLY_OPTIONS = [0, 1, 3, 5];
   const LATE_OPTIONS = [1, 2, 3, 5, 10, 15];

@@ -14,7 +14,7 @@
   const coverage = $derived(coverageOf(app.overview));
   const withheld = $derived(scheduleSuppressed(coverage));
   const caveat = $derived(coverageNote(coverage));
-  const matchText = $derived(coverage.matchRate === null ? '' : `${Math.round(coverage.matchRate * 100)}% trip-ID match`);
+  const matchText = $derived(coverage.matchRate === null ? '' : `${Math.round(coverage.matchRate * 100)}% schedule match`);
   /** A share over n events: "too few trips" under the minimum, a * for a low sample. */
   const shownPct = (value: number | null, n: number) => (withheld ? DASH : isShown(n) ? `${pct(value)}${sampleState(n) === 'low' ? '*' : ''}` : TOO_FEW);
   const minutesBare = (seconds: number | null | undefined) => (seconds === null || seconds === undefined ? DASH : (seconds / 60).toFixed(1));

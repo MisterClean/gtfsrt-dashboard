@@ -119,6 +119,14 @@ impl Clock {
     pub fn local_date(&self, epoch: i64) -> Option<ServiceDate> {
         ServiceDate::from_epoch_utc(epoch + i64::from(self.offset_at(epoch)))
     }
+
+    /// Start of a local calendar date. This can differ from the GTFS origin
+    /// when the offset changes between midnight and noon.
+    pub fn local_midnight(&self, date: ServiceDate) -> Option<i64> {
+        let midnight = date.utc_midnight()?;
+        let first = midnight - i64::from(self.offset_at(midnight));
+        Some(midnight - i64::from(self.offset_at(first)))
+    }
 }
 
 /// Hour buckets run past 24 so overnight service stays on its service date.

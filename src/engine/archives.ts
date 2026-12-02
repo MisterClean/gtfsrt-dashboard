@@ -1,4 +1,6 @@
-import {ALMANAC_R2, ARCHIVE, DEFAULT_ARCHIVE_ID, MAX_METADATA_BYTES, archiveObjectURL, enforceObjectSize} from './contracts.js';
+import {ALMANAC_R2, ARCHIVE, CHICAGO_POSITIONS, DEFAULT_ARCHIVE_ID, MAX_METADATA_BYTES, archiveObjectURL, enforceObjectSize} from './contracts.js';
+import {CHICAGO_ARCHIVE_ID, CHICAGO_FEEDS, CHICAGO_TIMEZONE, CTA_SCHEDULE_URL, chicagoCatalog, chicagoManifest, chicagoPointer, type PositionGap} from './chicago.ts';
+import {ctaFixesQuery} from './cta-positions.ts';
 import type {ArchiveInfo, Feed, FeedRef} from './types.ts';
 
 export interface ArchiveObject {
@@ -8,6 +10,7 @@ export interface ArchiveObject {
   bytes?: number;
   /** SHA-256 from the immutable position manifest. */
   sha256?: string;
+  rows?: number;
   /** Coverage before the first observed poll is unknown on the initial partition. */
   firstPartition?: boolean;
 }
@@ -16,7 +19,17 @@ type ResolveObject = (path: string) => ArchiveObject;
 
 export interface FeedArchive {
   committed?: true;
-  position(utcDate: string): Promise<ArchiveObject | null>;
+  position(partitionDate: string): Promise<ArchiveObject | null>;
+  /** Most archives partition by UTC date. Local files follow the agency's calendar. */
+  localPartitions?: true;
+  /** An alternate input schema projected to the engine's position columns. */
+  positionQuery?: (columns: string[], alias: string, start: number, end: number) => string;
+  positionGaps?: () => Promise<PositionGap[]>;
+  /** Whole-object verification for hosts without browser-visible byte-range headers. */
+  wholePositions?: true;
+  /** Realtime data without GTFS trip IDs may use an explicit schedule matching policy. */
+  tripMatching?: 'cta-bus' | 'unavailable';
+  routeType?: number;
   /** Resolve gtfsrt.io-compatible static tables, when this source publishes them. */
   schedule: ResolveObject | null;
   scheduleUrl?: string;
@@ -89,7 +102,7 @@ export async function verifyArchiveDigest(object: ArchiveObject, file: Blob) {
   if (digest !== object.sha256) throw new Error('The archive file failed its SHA-256 check.');
 }
 
-export function readBlob(response: Response, maxBytes: number, label: string) {
+export function readBlob(response: Response, maxBytes: number, label: string, onBytes?: (bytes: number) => void) {
   if (!response.body || Number(response.headers.get('content-length')) > maxBytes) {
     void response.body?.cancel().catch(() => {});
     throw new Error(`${label} is larger than expected or has no body.`);
@@ -99,6 +112,7 @@ export function readBlob(response: Response, maxBytes: number, label: string) {
     transform(chunk, controller) {
       bytes += chunk.byteLength;
       if (bytes > maxBytes) throw new Error(`${label} is larger than expected.`);
+      onBytes?.(chunk.byteLength);
       controller.enqueue(chunk);
     },
   }));
@@ -110,7 +124,10 @@ async function readJson(object: ArchiveObject, label: string, signal?: AbortSign
   const response = await fetchArchive(object, {cache: 'no-cache', signal}, timeout);
   if (response.status === 404) return undefined;
   if (!response.ok) throw new Error(`${label} returned HTTP ${response.status}.`);
-  return JSON.parse(await (await readBlob(response, MAX_METADATA_BYTES, label)).text()) as unknown;
+  const file = await readBlob(response, object.bytes ?? MAX_METADATA_BYTES, label);
+  if (object.bytes !== undefined && file.size !== object.bytes) throw new Error(`${label} returned an unexpected size.`);
+  await verifyArchiveDigest(object, file);
+  return JSON.parse(await file.text()) as unknown;
 }
 
 const JSON_FRESH_MS = 5 * 60_000;
@@ -118,15 +135,16 @@ const jsonCache = new Map<string, {at: number; value: Promise<unknown>}>();
 
 /** Revalidate shared catalogs after five minutes and drop failures immediately. */
 export function archiveJson(object: ArchiveObject, label: string, timeout?: number) {
-  const kept = jsonCache.get(object.url);
+  const key = object.sha256 ? `${object.url}|${object.sha256}|${object.bytes}` : object.url;
+  const kept = jsonCache.get(key);
   if (kept && Date.now() - kept.at < JSON_FRESH_MS) return kept.value;
   const value = readJson(object, label, undefined, timeout).then(data => {
     if (data === undefined) throw new Error(`${label} returned HTTP 404.`);
     return data;
   });
-  jsonCache.set(object.url, {at: Date.now(), value});
+  jsonCache.set(key, {at: Date.now(), value});
   void value.catch(() => {
-    if (jsonCache.get(object.url)?.value === value) jsonCache.delete(object.url);
+    if (jsonCache.get(key)?.value === value) jsonCache.delete(key);
   });
   return value;
 }
@@ -171,6 +189,46 @@ function publicArchive(): ArchiveSource {
       schedule: object,
       position: async date => object(realtimePath('vehicle_positions', date, feed.base64url)),
     }),
+  };
+}
+
+function chicagoArchive(): ArchiveSource {
+  const object = objectResolver(CHICAGO_POSITIONS, 'omit');
+  const schedule = objectResolver(ALMANAC_R2, 'omit');
+  const info = {
+    id: CHICAGO_ARCHIVE_ID, label: 'Chicago Transit Alerts',
+    website: 'https://chicagotransitalerts.app/subscribe/#use-the-data',
+    positionTimezone: CHICAGO_TIMEZONE,
+  };
+  let current: {sha256: string; bytes: number; manifest: Promise<ReturnType<typeof chicagoManifest>>} | undefined;
+  async function load() {
+    const pointer = chicagoPointer(await archiveJson(object('index.json'), 'Chicago Transit Alerts index'));
+    if (current?.sha256 === pointer.sha256 && current.bytes === pointer.bytes) return current.manifest;
+    const manifest = archiveJson({...pointer, credentials: 'omit'}, 'Chicago Transit Alerts manifest').then(chicagoManifest);
+    current = {sha256: pointer.sha256, bytes: pointer.bytes, manifest};
+    void manifest.catch(() => { if (current?.manifest === manifest) current = undefined; });
+    return manifest;
+  }
+  return {
+    info,
+    catalog: async () => chicagoCatalog(await load()),
+    open(feed) {
+      const mode = feed.base64url === CHICAGO_FEEDS.bus ? 'bus' : feed.base64url === CHICAGO_FEEDS.train ? 'train' : null;
+      if (!mode) throw new Error('Unknown Chicago Transit Alerts feed.');
+      let reading: ReturnType<typeof load> | undefined;
+      const snapshot = () => reading ??= load().catch(error => { reading = undefined; throw error; });
+      return {
+        committed: true, schedule, scheduleUrl: CTA_SCHEDULE_URL, timezone: CHICAGO_TIMEZONE,
+        localPartitions: true, wholePositions: true,
+        tripMatching: mode === 'bus' ? 'cta-bus' : 'unavailable', routeType: mode === 'bus' ? 3 : 1,
+        positionQuery: (columns, alias, start, end) => ctaFixesQuery(columns, alias, start, end, mode),
+        positionGaps: async () => (await snapshot())[mode].gaps,
+        async position(date) {
+          const file = (await snapshot())[mode].files.get(date);
+          return file ? {...file, credentials: 'omit', firstPartition: date === feed.date_min} : null;
+        },
+      };
+    },
   };
 }
 
@@ -273,8 +331,7 @@ function configuredTimezones(value: unknown) {
 
 /** The host may add any number of same-origin committed archives without rebuilding the app. */
 export async function loadArchives(baseUrl: string) {
-  const builtIn = publicArchive();
-  const sources = new Map([[builtIn.info.id, builtIn]]);
+  const sources = new Map([publicArchive(), chicagoArchive()].map(source => [source.info.id, source]));
   const config = await readJson({url: new URL('archive-sources.json', baseUrl).href, credentials: 'same-origin'}, 'Archive configuration');
   if (config === undefined) return sources;
   if (!Array.isArray(config)) throw new Error('archive-sources.json must contain an array of archives.');

@@ -1,7 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {ALMANAC_ARCHIVE_ID, almanacArchive, loadArchives, rangeValidator, scopedFeedKey, verifyArchiveDigest} from '../src/engine/archives.ts';
-import {ARCHIVE, DEFAULT_ARCHIVE_ID} from '../src/engine/contracts.js';
+import {CHICAGO_ARCHIVE_ID, CTA_SCHEDULE_URL, chicagoManifest, chicagoPointer} from '../src/engine/chicago.ts';
+import {ALMANAC_R2, ARCHIVE, CHICAGO_POSITIONS, DEFAULT_ARCHIVE_ID} from '../src/engine/contracts.js';
 
 const base = 'https://almanac.example/transit/';
 const date = '2026-11-15';
@@ -28,7 +30,7 @@ test('registry resolves public and multiple committed archives with stable cache
   });
 
   const sources = await loadArchives(base);
-  assert.deepEqual([...sources.keys()], [DEFAULT_ARCHIVE_ID, 'b2', 'third']);
+  assert.deepEqual([...sources.keys()], [DEFAULT_ARCHIVE_ID, CHICAGO_ARCHIVE_ID, 'b2', 'third']);
   const signal = new AbortController().signal;
   const publicReader = sources.get(DEFAULT_ARCHIVE_ID).open(feed, signal);
   assert.deepEqual(await publicReader.position(date), {url: ARCHIVE + partition, credentials: 'omit'});
@@ -49,7 +51,7 @@ test('registry resolves public and multiple committed archives with stable cache
 
   const cacheKeys = [...sources.keys()].map(sourceId => scopedFeedKey({sourceId, feedKey: feed.base64url}));
   assert.equal(cacheKeys[0], feed.base64url);
-  assert.equal(new Set(cacheKeys).size, 3);
+  assert.equal(new Set(cacheKeys).size, 4);
   assert.throws(() => scopedFeedKey({sourceId: 'b2', feedKey: '../../feed'}), /Invalid archive or feed ID/);
 });
 
@@ -73,7 +75,7 @@ test('commits distinguish absent positions from denied requests and reject an un
 
 test('an absent configuration still opens the public archive', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response(null, {status: 404}));
-  assert.deepEqual([...(await loadArchives(base)).keys()], [DEFAULT_ARCHIVE_ID]);
+  assert.deepEqual([...(await loadArchives(base)).keys()], [DEFAULT_ARCHIVE_ID, CHICAGO_ARCHIVE_ID]);
 });
 
 test('public downloads use one commit per day and omit browser credentials', async t => {
@@ -125,7 +127,7 @@ test('the public Almanac mirror serves both archive views with anonymous request
   });
 
   const sources = await loadArchives(base);
-  assert.deepEqual([...sources.keys()], [DEFAULT_ARCHIVE_ID, ALMANAC_ARCHIVE_ID]);
+  assert.deepEqual([...sources.keys()], [DEFAULT_ARCHIVE_ID, CHICAGO_ARCHIVE_ID, ALMANAC_ARCHIVE_ID]);
   const source = sources.get(ALMANAC_ARCHIVE_ID);
   assert.deepEqual(await source.catalog(), [scheduledFeed]);
   const reader = source.open(scheduledFeed, new AbortController().signal);
@@ -153,4 +155,58 @@ test('committed reads require the expected range and check the assembled bytes',
   validate(response('bytes 1-2/3', '"one"'), 1, 2);
   await verifyArchiveDigest(object, new Blob(['abc']));
   await assert.rejects(verifyArchiveDigest(object, new Blob(['xyz'])), /SHA-256/);
+});
+
+test('Chicago uses immutable local position files and gets CTA timetables from the Almanac archive', async t => {
+  const partitionFor = mode => ({
+    path: `positions/${mode}/2026/11/${date}.${generation}.parquet`,
+    schema_version: 2, format: 'parquet', sha256: generation, bytes: 11, rows: 7,
+  });
+  const buses = partitionFor('bus');
+  const snapshot = {
+    manifest_version: 2, schema_version: 2, format: 'parquet', timezone: 'America/Chicago',
+    days: [{date, files: {bus: buses, train: partitionFor('train')}}],
+    known_gaps: [{start: `${date}T14:00-06:00`, end: `${date}T14:15-06:00`, feeds: ['train'], note: 'No polls recorded'}],
+  };
+  const encoded = Buffer.from(JSON.stringify(snapshot));
+  const sha256 = createHash('sha256').update(encoded).digest('hex');
+  const path = `positions/manifests/${sha256}.json`;
+  const pointer = {manifest_version: 2, path, sha256, bytes: encoded.length};
+  let manifestReads = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === base + 'archive-sources.json') return new Response(null, {status: 404});
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    if (url === CHICAGO_POSITIONS + 'index.json') return Response.json(pointer);
+    assert.equal(url, CHICAGO_POSITIONS + path.slice('positions/'.length));
+    manifestReads += 1;
+    return new Response(manifestReads === 1 ? Buffer.alloc(encoded.length, '0') : encoded);
+  });
+
+  const source = (await loadArchives(base)).get(CHICAGO_ARCHIVE_ID);
+  await assert.rejects(source.catalog(), /SHA-256/);
+  const [bus, rail] = await source.catalog();
+  assert.deepEqual([bus.base64url, rail.base64url], ['cta-bus', 'cta-rail']);
+  assert.equal(bus.total_records, 7);
+  assert.equal(rail.date_min, date);
+  const signal = new AbortController().signal;
+  const busArchive = source.open(bus, signal);
+  const railArchive = source.open(rail, signal);
+  assert.equal(busArchive.timezone, 'America/Chicago');
+  assert.equal(busArchive.localPartitions, true);
+  assert.equal(busArchive.wholePositions, true);
+  assert.equal(busArchive.scheduleUrl, CTA_SCHEDULE_URL);
+  assert.equal(busArchive.schedule('schedules.json').url, `${ALMANAC_R2}schedules.json`);
+  assert.equal(busArchive.tripMatching, 'cta-bus');
+  assert.equal(railArchive.tripMatching, 'unavailable');
+  assert.deepEqual(await busArchive.position(date), {
+    url: CHICAGO_POSITIONS + buses.path.slice('positions/'.length), credentials: 'omit', sha256: generation,
+    bytes: 11, rows: 7, firstPartition: true,
+  });
+  assert.equal(await busArchive.position('2026-11-14'), null);
+  assert.deepEqual(await busArchive.positionGaps(), []);
+  assert.equal((await railArchive.positionGaps())[0].note, 'No polls recorded');
+  assert.equal(manifestReads, 2);
+  assert.throws(() => chicagoPointer({...pointer, path: 'https://untrusted.example/manifest.json'}), /invalid positions manifest/);
+  assert.throws(() => chicagoManifest({...snapshot, days: [{date, files: {bus: {...buses, path: '../bus.parquet'}}}]}), /invalid positions manifest/);
 });

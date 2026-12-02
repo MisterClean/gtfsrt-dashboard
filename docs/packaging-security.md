@@ -1,6 +1,6 @@
 # Packaging and browser security
 
-One versioned static release contains every executable dependency. A visitor opens an HTTPS URL and installs nothing. The default archive and optional basemap are external connections. Additional archives use the app's origin.
+One versioned static release contains every executable dependency. A visitor opens an HTTPS URL and installs nothing. The public archive endpoints, Chicago Transit Alerts position archive and optional basemap are external connections. Additional private archives use the app's origin.
 
 | Part | Release artifact |
 | --- | --- |
@@ -51,12 +51,12 @@ Production requirements:
 ## Who sees what
 
 - **The website host** sees ordinary page requests and may serve files for a configured same-origin archive. Analysis results stay in the browser.
-- **The archive host** sees which objects are requested. The browser contacts Google Cloud Storage directly for gtfsrt.io.
+- **The archive host** sees which objects are requested. The browser contacts Google Cloud Storage for gtfsrt.io, and the respective public Cloudflare hosts for the Transit Almanac mirror and Chicago Transit Alerts positions.
 - **OpenFreeMap** sees the visitor's network address and the map area on screen when the street basemap is on. It needs no key or account, and the visitor can turn it off. Transit data never goes there.
 
 The app runs no analytics. Results stay in the visitor's browser until they clear them.
 
-The basemap is the one outside dependency added since the MVP, and it is a deliberate trade-off. Planners need street names to locate a problem. If the tiles fail to load or the visitor turns them off, the speed lines still draw on a plain background.
+If the basemap tiles fail to load or the visitor turns them off, the speed lines still draw on a plain background.
 
 ## Open gates
 
