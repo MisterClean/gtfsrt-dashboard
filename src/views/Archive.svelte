@@ -4,13 +4,13 @@
   import ArchiveFigure from '../components/ArchiveFigure.svelte';
   import {ALMANAC_ARCHIVE_ID, almanacArchive, loadArchives} from '../engine/archives';
   import type {Feed} from '../engine/types';
-  import {fileLabels, sample, sampleFeed, type ArchiveExample} from '../lib/archive-sample';
+  import {browserSample, fileLabels, sample, type ArchiveExample} from '../lib/archive-sample';
   import {bytes, dateLabel, plural} from '../lib/format';
 
   const home = new URL('../', location.href);
   let archive = $state.raw(almanacArchive(home.href, true));
   const sourceLink = `../?source=${ALMANAC_ARCHIVE_ID}`;
-  const sampleApp = `${sourceLink}&${new URLSearchParams({feed: sampleFeed, from: sample.date, to: sample.date})}`;
+  const sampleApp = `${sourceLink}&${new URLSearchParams({feed: browserSample.feedKey, from: browserSample.date, to: browserSample.date})}`;
   type Agency = {id: string; name: string; min: string; max: string; feeds: Feed[]};
   type ArchiveFile = NonNullable<Awaited<ReturnType<typeof archive.files>>[number]>;
 
@@ -60,7 +60,7 @@
       agencies = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name));
       catalogState = 'ready';
       if (agencies.length) {
-        selectAgency(groups.has(sample.agency) ? sample.agency : agencies[0].id);
+        selectAgency(groups.has(browserSample.agency) ? browserSample.agency : agencies[0].id);
         void findFiles();
       }
     } catch {
@@ -200,7 +200,7 @@
     <section class="browser" id="web-app" aria-labelledby="browser-title">
       <h2 id="browser-title">Explore in your browser</h2>
       <ol>
-        <li>Open the app with <strong>Transit Almanac archive</strong> as the data source, then choose an agency.</li>
+        <li>Open the app to try <strong>{browserSample.name}</strong>, or choose another agency under <strong>Transit Almanac archive</strong>.</li>
         <li>Pick a <strong>local service day</strong> and select <strong>Analyze</strong>. Evening service can cross midnight UTC, so the app may read two daily files.</li>
         <li>Open <strong>Speed map</strong> to see where vehicles slowed. <strong>Data &amp; methods</strong> shows coverage and which schedule matched.</li>
       </ol>
