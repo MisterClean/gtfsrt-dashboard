@@ -96,7 +96,7 @@ export function putEntry(store: Store, key: string, value: unknown): Promise<boo
 }
 
 export const dayKey = (feed: string, date: number, version: number) => `${feed}|${date}|${version}`;
-export const scheduleKey = (feed: string, digest: string) => `${feed}|${digest}`;
+export const scheduleKey = (feed: string, digest: string, version: number) => `${feed}|${digest}|${version}`;
 
 export interface DayEntry {
   cube: Uint8Array; digest: string; savedAt: string;

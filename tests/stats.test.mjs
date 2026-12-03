@@ -74,6 +74,22 @@ test('coverage: full, partial, suppressed and GPS-only days', () => {
   assert.equal(mixed.gpsDays, 1);
 });
 
+test('GPS fallback match rates do not suppress days measured against the schedule', () => {
+  const fallback = {...gps(), method: 'gps_low_inferred_match', trip_match: 0.09};
+  const joined = day({method: 'schedule_inferred', trip_match: 0.97});
+  const mixed = coverageOf({days: [joined, fallback]});
+  assert.deepEqual(mixed, {mode: 'partial', matchRate: 0.97, gpsDays: 1, days: 2});
+  assert.ok(!scheduleSuppressed(mixed));
+  assert.match(coverageNote(mixed), /passenger service-hour figures/);
+  assert.equal(coverageOf({days: [fallback]}).mode, 'gps');
+  assert.equal(coverageOf({days: [day({method: 'schedule', trip_match: 0.19}), fallback]}).mode, 'suppressed');
+});
+
+test('a recorded schedule method counts even when the filtered totals are empty', () => {
+  const empty = {...gps(), method: 'schedule_inferred', warnings: []};
+  assert.deepEqual(coverageOf({days: [empty]}), {mode: 'full', matchRate: null, gpsDays: 0, days: 1});
+});
+
 test('the worst-hour pool excludes thin overnight service', () => {
   const hours = [
     {hour: 3, service: 0.4, n: 25},

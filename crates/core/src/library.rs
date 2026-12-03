@@ -5,7 +5,9 @@
 //! segments, keyed by stable IDs and geography.
 
 use crate::cube::{DayCube, StopEvent};
-use crate::schedule::{Bin, Pattern, RouteMeta, ScheduleMeta, SegKey, SegMeta, StopMeta};
+use crate::schedule::{
+    Bin, Pattern, RouteMeta, ScheduleMeta, SegKey, SegMeta, StopCalls, StopMeta,
+};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 
@@ -31,6 +33,8 @@ struct Remap {
     patterns: Vec<u32>,
 }
 
+type PatternKey = (u32, u8, String, StopCalls, Vec<i32>);
+
 /// Every analysed day for one feed, on shared indexes.
 #[derive(Default)]
 pub struct Library {
@@ -44,7 +48,7 @@ pub struct Library {
     pub corridors: Vec<Corridor>,
     corridor_ids: FxHashMap<CorridorKey, u32>,
     pub patterns: Vec<Pattern>,
-    pattern_ids: FxHashMap<(u32, u8, String, Vec<u32>), u32>,
+    pattern_ids: FxHashMap<PatternKey, u32>,
     pub days: BTreeMap<u32, DayCube>,
     pub events: FxHashMap<u32, Vec<StopEvent>>,
     pub center: (f64, f64),
@@ -177,23 +181,50 @@ impl Library {
             .iter()
             .map(|stop| stops[*stop as usize])
             .collect();
-        let key = (route, pattern.dir, pattern.shape_id.clone(), stop_list);
+        let calls = stop_list
+            .iter()
+            .copied()
+            .zip(pattern.access.iter().copied())
+            .collect();
+        // A single shape can serve the same stop IDs on different passes.
+        // Ten-meter buckets distinguish those placements without depending on
+        // incidental sub-meter changes in projection between schedule versions.
+        let stop_places = pattern
+            .stop_s
+            .iter()
+            .map(|s| (s / 10.0).round() as i32)
+            .collect();
+        let key = (
+            route,
+            pattern.dir,
+            pattern.shape_id.clone(),
+            calls,
+            stop_places,
+        );
         if let Some(index) = self.pattern_ids.get(&key) {
             self.patterns[*index as usize].trip_count += pattern.trip_count;
             return *index;
         }
         let index = self.patterns.len() as u32;
-        let stop_list = key.3.clone();
         self.pattern_ids.insert(key, index);
+        // Reports measure distance from the first passenger stop. Keeping the
+        // original stop indices lets cached events still address repeated stops on loops.
+        let (start, end) = pattern
+            .passenger_stops()
+            .map(|(first, last)| (pattern.stop_s[first], pattern.stop_s[last]))
+            .unwrap_or_default();
         self.patterns.push(Pattern {
             route,
             stops: stop_list,
+            stop_s: pattern.stop_s.iter().map(|s| s - start).collect(),
+            length_m: end - start,
             bins: pattern
                 .bins
                 .iter()
                 .map(|bin| Bin {
                     seg: segs[bin.seg as usize],
-                    ..*bin
+                    s0: bin.s0 - start,
+                    s1: bin.s1 - start,
                 })
                 .collect(),
             ..pattern.clone()

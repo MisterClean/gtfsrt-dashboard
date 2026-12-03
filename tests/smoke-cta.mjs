@@ -51,12 +51,14 @@ async function analyze(browser, mode, date) {
         speed: overview?.speed, scheduled: overview?.trips_scheduled_per_day, observed: overview?.trips_observed_per_day,
         timepoints: overview?.on_time.total, headways: overview?.headways?.count ?? 0, scaleMode,
         routes: routes.map(route => ({id: route.id, name: route.long_name, mode: route.mode})),
+        metric: quality?.metric_version, outsideSeconds: quality?.days[0]?.quality?.seconds_layover,
         warnings: Array.from(quality?.days[0]?.warnings ?? []), partial: days[dateNumber]?.partial,
         reads: reads.map(read => ({date: read.date, rows: read.rows, status: read.status, url: read.url})),
       };
     }, day);
     assert.equal(summary.error, null, JSON.stringify({summary, failures, errors}));
     assert.ok(summary.speed > 0);
+    assert.ok(summary.metric >= 5, "passenger-boundary engine is deployed");
     assert.ok(summary.reads.some(read => read.rows > 0 && read.url?.startsWith(`${CHICAGO_POSITIONS}${mode}/`)));
     assert.ok(fetched.length > 0, 'analysis downloads real position data from the publisher');
     assert.deepEqual(errors, [], 'no uncaught browser errors');
@@ -72,6 +74,24 @@ async function analyze(browser, mode, date) {
       assert.ok(summary.scheduled > 10000 && summary.observed > 10000, JSON.stringify(summary));
       assert.ok(summary.timepoints > 10000 && summary.headways > 1000, 'departure reliability and frequent-service headways are measured');
       assert.ok(summary.routes.length > 100);
+      if (date === '2026-11-20') {
+        assert.ok(summary.outsideSeconds > 0, 'exterior terminal intervals were identified');
+        for (const [route, scheduled] of [['85', 122], ['94', 85]]) {
+          await page.evaluate(id => window.__transit.go('route', id), route);
+          await page.locator('select').filter({has: page.locator(`option:checked[value="${route}"]`)}).first().waitFor();
+          const buttons = page.getByRole('group', {name: 'Direction'}).getByRole('button');
+          await buttons.nth(1).waitFor();
+          for (const button of await buttons.all()) {
+            await button.click();
+            const reads = page.locator('[data-direction-coverage]');
+            await reads.filter({hasText: `of ${scheduled} scheduled trips`}).waitFor();
+            const coverage = await reads.innerText();
+            const observed = Number(coverage.match(/^([\d,]+)/)?.[1].replaceAll(',', ''));
+            assert.ok(observed / scheduled > 0.8, `Route ${route} ${await button.textContent()}: ${coverage}`);
+            console.log(`Route ${route} ${await button.textContent()}: ${coverage}`);
+          }
+        }
+      }
     } else {
       assert.equal(summary.method, 'gps_no_trip_ids');
       assert.equal(summary.match, null);

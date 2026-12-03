@@ -418,7 +418,9 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
             const [arrivalOffsets, arrivalBytes] = textColumn(batch, 'arrival_time');
             const [departureOffsets, departureBytes] = textColumn(batch, 'departure_time');
             target.pushStopTimes(tripOffsets, tripBytes, stopOffsets, stopBytes, numberColumn(batch, 'stop_sequence'),
-              arrivalOffsets, arrivalBytes, departureOffsets, departureBytes, numberColumn(batch, 'timepoint'));
+              arrivalOffsets, arrivalBytes, departureOffsets, departureBytes, numberColumn(batch, 'timepoint'),
+              numberColumn(batch, 'pickup_type'), numberColumn(batch, 'drop_off_type'),
+              numberColumn(batch, 'shape_dist_traveled'));
             if (ctaBus) {
               const [headsignOffsets, headsignBytes] = textColumn(batch, 'stop_headsign');
               target.pushStopHeadsigns(tripOffsets, tripBytes, numberColumn(batch, 'stop_sequence'), headsignOffsets, headsignBytes);
@@ -428,7 +430,7 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
           await stream(run, sql, batch => {
             const [shapeOffsets, shapeBytes] = textColumn(batch, 'shape_id');
             target.pushShapes(shapeOffsets, shapeBytes, numberColumn(batch, 'shape_pt_sequence'),
-              numberColumn(batch, 'shape_pt_lat'), numberColumn(batch, 'shape_pt_lon'));
+              numberColumn(batch, 'shape_pt_lat'), numberColumn(batch, 'shape_pt_lon'), numberColumn(batch, 'shape_dist_traveled'));
           });
         } else if (table === 'routes') {
           for (const route of await routeLabelsOf(run, sql)) {
@@ -486,7 +488,7 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
   }
   run.stage(`Placing stops on the ${label} route lines`, undefined, undefined, undefined, {phase: 'schedule'});
   const meta = target.finishSchedule(run.archive.routeType);
-  await run.wait(putEntry('schedules', scheduleKey(run.cacheKey, key), {meta} satisfies ScheduleEntry));
+  await run.wait(putEntry('schedules', scheduleKey(run.cacheKey, key, Engine.metricVersion()), {meta} satisfies ScheduleEntry));
   const record: ScheduleRecord = {
     key, bases: choice.bases.map(base => run.archive.schedule!(base).url), retrieved: choice.retrieved, published_before: choice.published_before,
     timezone: timezone ?? target.scheduleTimezone() ?? null, warnings: JSON.parse(target.scheduleWarnings()),
@@ -580,7 +582,7 @@ async function restoreDay(run: Run, date: number, scheduleChoice?: string | null
   }
   try {
     if (!run.engine.hasSchedule(entry.digest)) {
-      const schedule = await run.wait(getEntry<ScheduleEntry>('schedules', scheduleKey(run.cacheKey, entry.digest)));
+      const schedule = await run.wait(getEntry<ScheduleEntry>('schedules', scheduleKey(run.cacheKey, entry.digest, Engine.metricVersion())));
       if (!schedule || !run.engine.importSchedule(schedule.meta)) return false;
     }
     // Stop events load on demand, because most days are never drawn as a string line.
@@ -919,7 +921,7 @@ async function execute(run: Run, request: AnalyzeRequest, result: AnalyzeResult)
         let saved = false;
         if (output.status === 'complete' && output.cube) {
           saved = true;
-          if (output.meta) saved = await run.wait(putEntry('schedules', scheduleKey(run.cacheKey, digest), {meta: output.meta} satisfies ScheduleEntry));
+          if (output.meta) saved = await run.wait(putEntry('schedules', scheduleKey(run.cacheKey, digest, Engine.metricVersion()), {meta: output.meta} satisfies ScheduleEntry));
           let positions: DayEntry['positions'];
           if (run.archive.committed) {
             positions = await run.wait(Promise.all(planRead([date]).files.map(async ({date}) =>

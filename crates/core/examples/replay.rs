@@ -9,7 +9,9 @@ use std::{collections::HashMap, env, error::Error, fs, path::Path, time::Instant
 use transit_core::cube;
 use transit_core::day::process_day;
 use transit_core::rt::{RawFix, RtBuffer};
-use transit_core::schedule::{RouteMeta, ScheduleBuilder, StopMeta, parse_gtfs_time};
+use transit_core::schedule::{
+    RouteMeta, ScheduleBuilder, StopAccess, StopMeta, StopTimeOptions, parse_gtfs_time,
+};
 use transit_core::time::{Clock, ServiceDate};
 
 type Rows = (Vec<String>, csv::StringRecordsIntoIter<fs::File>);
@@ -97,11 +99,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         let col = index(&headers);
         for row in rows {
             let row = row?;
-            builder.add_shape_point(
+            builder.add_shape_point_with_distance(
                 &row[col["shape_id"]],
                 row[col["shape_pt_sequence"]].parse().unwrap_or(0),
                 row[col["shape_pt_lat"]].parse().unwrap_or(f64::NAN),
                 row[col["shape_pt_lon"]].parse().unwrap_or(f64::NAN),
+                col.get("shape_dist_traveled")
+                    .and_then(|i| row.get(*i))
+                    .and_then(|v| v.parse().ok()),
             );
         }
     }
@@ -165,16 +170,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         let col = index(&headers);
         for row in rows {
             let row = row?;
-            builder.add_stop_time(
+            let field = |name: &str| col.get(name).and_then(|i| row.get(*i));
+            builder.add_stop_time_with_options(
                 &row[col["trip_id"]],
                 &row[col["stop_id"]],
                 row[col["stop_sequence"]].parse().unwrap_or(0),
                 parse_gtfs_time(&row[col["arrival_time"]]),
                 parse_gtfs_time(&row[col["departure_time"]]),
-                col.get("timepoint")
-                    .and_then(|i| row.get(*i))
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t == "1"),
+                StopTimeOptions {
+                    timepoint: field("timepoint")
+                        .filter(|t| !t.is_empty())
+                        .map(|t| t == "1"),
+                    access: StopAccess::from_gtfs(
+                        field("pickup_type")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0),
+                        field("drop_off_type")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0),
+                    ),
+                    shape_dist_traveled: field("shape_dist_traveled").and_then(|s| s.parse().ok()),
+                },
             );
         }
     }

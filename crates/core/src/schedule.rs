@@ -5,7 +5,7 @@
 //! street segments ([`SegKey`]) defined by a geographic grid rather than by
 //! shape IDs, which lets results merge across schedule versions.
 
-use crate::geo::{Polyline, assign_stop_positions, remove_spikes};
+use crate::geo::{Polyline, assign_stop_positions, remove_spikes_by, valid_coordinate};
 use crate::time::ServiceDate;
 use chrono::Weekday;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -77,7 +77,46 @@ pub struct Bin {
     pub seg: u32,
 }
 
-/// One distinct way of running a route: a shape plus an ordered stop list.
+/// Whether a rider can board or alight at this stop on this pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StopAccess {
+    pub pickup: bool,
+    pub drop_off: bool,
+}
+
+impl StopAccess {
+    /// GTFS type 1 prohibits service. Types 2 and 3 allow on-request service.
+    pub fn from_gtfs(pickup_type: u8, drop_off_type: u8) -> Self {
+        Self {
+            pickup: pickup_type != 1,
+            drop_off: drop_off_type != 1,
+        }
+    }
+}
+
+impl Default for StopAccess {
+    fn default() -> Self {
+        Self::from_gtfs(0, 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StopTimeOptions {
+    pub timepoint: Option<bool>,
+    pub access: StopAccess,
+    /// In the producer's units. Used by adapters that know the feed's units.
+    pub shape_dist_traveled: Option<f32>,
+}
+
+pub(crate) type StopCalls = Vec<(u32, StopAccess)>;
+
+fn passenger_stops(access: &[StopAccess]) -> Option<(usize, usize)> {
+    let first = access.iter().position(|call| call.pickup)?;
+    let last = access.iter().rposition(|call| call.drop_off)?;
+    (first < last).then_some((first, last))
+}
+
+/// One distinct way of running a route, including its ordered passenger calls.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Pattern {
     pub route: u32,
@@ -86,12 +125,35 @@ pub struct Pattern {
     pub headsign: String,
     pub stops: Vec<u32>,
     pub stop_s: Vec<f32>,
+    pub access: Vec<StopAccess>,
     pub length_m: f32,
     pub trip_count: u32,
     pub synthetic_shape: bool,
     pub bins: Vec<Bin>,
     /// Simplified line as `[lon, lat]` pairs, for drawing the route.
     pub path: Vec<[f32; 2]>,
+}
+
+impl Pattern {
+    pub fn can_pick_up(&self, index: usize) -> bool {
+        self.access[index].pickup
+    }
+
+    pub fn can_drop_off(&self, index: usize) -> bool {
+        self.access[index].drop_off
+    }
+
+    pub fn passenger_stops(&self) -> Option<(usize, usize)> {
+        passenger_stops(&self.access)
+    }
+
+    /// Original stop indices, retained for time arrays and cached stop events.
+    pub fn passenger_calls(&self) -> impl Iterator<Item = usize> + '_ {
+        self.passenger_stops()
+            .into_iter()
+            .flat_map(|(first, last)| first..=last)
+            .filter(|&i| self.can_pick_up(i) || self.can_drop_off(i))
+    }
 }
 
 /// One scheduled trip. Its times live in the schedule's flat arrays starting at
@@ -104,6 +166,7 @@ pub struct Trip {
     pub pattern: u32,
     pub times_start: u32,
     pub has_timepoints: bool,
+    pub first_pickup_shape_dist: Option<f32>,
     pub stop_headsigns: Option<Box<StopHeadsigns>>,
 }
 
@@ -305,7 +368,7 @@ pub struct ScheduleBuilder {
     stop_ids: FxHashMap<String, u32>,
     shape_ids: FxHashMap<String, u32>,
     shape_names: Vec<String>,
-    shape_points: Vec<Vec<(i32, f64, f64)>>,
+    shape_points: Vec<Vec<ShapePoint>>,
     trips: Vec<RawTrip>,
     trip_ids: FxHashMap<String, u32>,
     services: Vec<Service>,
@@ -317,6 +380,13 @@ pub struct ScheduleBuilder {
 }
 
 #[derive(Clone, Copy)]
+struct ShapePoint {
+    sequence: i32,
+    location: (f64, f64),
+    distance: Option<f32>,
+}
+
+#[derive(Clone, Copy)]
 struct StopTimeRow {
     trip: u32,
     stop: u32,
@@ -324,6 +394,8 @@ struct StopTimeRow {
     arrival: i32,
     departure: i32,
     timepoint: Option<bool>,
+    access: StopAccess,
+    shape_dist_traveled: f32,
 }
 
 impl ScheduleBuilder {
@@ -357,6 +429,18 @@ impl ScheduleBuilder {
     }
 
     pub fn add_shape_point(&mut self, shape_id: &str, sequence: i32, lat: f64, lon: f64) {
+        self.add_shape_point_with_distance(shape_id, sequence, lat, lon, None);
+    }
+
+    /// Adds a vertex with an optional cumulative distance in the producer's units.
+    pub fn add_shape_point_with_distance(
+        &mut self,
+        shape_id: &str,
+        sequence: i32,
+        lat: f64,
+        lon: f64,
+        shape_dist_traveled: Option<f32>,
+    ) {
         let index = match self.shape_ids.get(shape_id) {
             Some(index) => *index,
             None => {
@@ -367,7 +451,11 @@ impl ScheduleBuilder {
                 index
             }
         };
-        self.shape_points[index as usize].push((sequence, lat, lon));
+        self.shape_points[index as usize].push(ShapePoint {
+            sequence,
+            location: (lat, lon),
+            distance: shape_dist_traveled.filter(|value| value.is_finite() && *value >= 0.0),
+        });
     }
 
     fn service_index(&mut self, service_id: &str) -> u32 {
@@ -455,6 +543,28 @@ impl ScheduleBuilder {
         departure: Option<i32>,
         timepoint: Option<bool>,
     ) {
+        self.add_stop_time_with_options(
+            trip_id,
+            stop_id,
+            sequence,
+            arrival,
+            departure,
+            StopTimeOptions {
+                timepoint,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn add_stop_time_with_options(
+        &mut self,
+        trip_id: &str,
+        stop_id: &str,
+        sequence: i32,
+        arrival: Option<i32>,
+        departure: Option<i32>,
+        options: StopTimeOptions,
+    ) {
         let (Some(trip), Some(stop)) = (
             self.trip_ids.get(trip_id).copied(),
             self.stop_ids.get(stop_id).copied(),
@@ -474,7 +584,12 @@ impl ScheduleBuilder {
             sequence,
             arrival: arrival.or(departure).unwrap_or(TIME_UNKNOWN),
             departure: departure.or(arrival).unwrap_or(TIME_UNKNOWN),
-            timepoint,
+            timepoint: options.timepoint,
+            access: options.access,
+            shape_dist_traveled: options
+                .shape_dist_traveled
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .unwrap_or(-1.0),
         });
     }
 
@@ -501,12 +616,14 @@ impl ScheduleBuilder {
         let center = stop_center(&self.stops);
         let grid = Grid::for_latitude(center.0);
 
-        let mut lines: Vec<Option<Polyline>> = Vec::with_capacity(self.shape_points.len());
-        for points in &mut self.shape_points {
-            points.sort_unstable_by_key(|p| p.0);
-            let latlon: Vec<(f64, f64)> = points.iter().map(|p| (p.1, p.2)).collect();
-            lines.push(Polyline::from_lat_lon(&remove_spikes(&latlon)));
-        }
+        let lines: Vec<_> = self
+            .shape_points
+            .iter_mut()
+            .map(|points| {
+                points.sort_unstable_by_key(|point| point.sequence);
+                CompiledShape::new(points)
+            })
+            .collect();
 
         let mut compiler = PatternCompiler::new(&self.stops, grid, &lines, &self.shape_names);
         let mut trips = Vec::with_capacity(self.trips.len());
@@ -539,7 +656,14 @@ impl ScheduleBuilder {
                 dropped += 1;
                 continue;
             }
-            let any_flag = rows.iter().any(|row| row.timepoint == Some(true));
+            let compiled = &compiler.patterns[pattern as usize];
+            let any_flag = compiled
+                .passenger_calls()
+                .any(|i| rows[i].timepoint == Some(true));
+            let first_pickup_shape_dist = compiled.passenger_stops().and_then(|(first, _)| {
+                let distance = rows[first].shape_dist_traveled;
+                (distance >= 0.0).then_some(distance)
+            });
             arrivals.extend(arrival);
             departures.extend(departure);
             timepoints.extend(rows.iter().map(|row| row.timepoint == Some(true)));
@@ -551,6 +675,7 @@ impl ScheduleBuilder {
                 pattern,
                 times_start,
                 has_timepoints: any_flag,
+                first_pickup_shape_dist,
                 stop_headsigns: raw.stop_headsigns.take(),
             });
             compiler.patterns[pattern as usize].trip_count += 1;
@@ -648,13 +773,128 @@ fn interpolate_times(arrival: &mut [i32], departure: &mut [i32], positions: &[f3
     true
 }
 
+struct CompiledShape {
+    line: Polyline,
+    distances: Vec<(f32, f32)>,
+}
+
+impl CompiledShape {
+    fn new(points: &[ShapePoint]) -> Option<Self> {
+        let kept = remove_spikes_by(points, |point| point.location);
+        let locations: Vec<_> = kept.iter().map(|point| point.location).collect();
+        let line = Polyline::from_lat_lon(&locations)?;
+        let distances = Self::distance_anchors(points, &kept, &line).unwrap_or_default();
+        Some(Self { line, distances })
+    }
+
+    fn distance_anchors(
+        points: &[ShapePoint],
+        kept: &[ShapePoint],
+        line: &Polyline,
+    ) -> Option<Vec<(f32, f32)>> {
+        // Validate the original order, including vertices removed as stop spikes.
+        let mut published = points.iter().filter_map(|point| point.distance);
+        let first = published.next()?;
+        published.try_fold(first, |previous, next| (next >= previous).then_some(next))?;
+
+        let mut line_index = 0;
+        let mut anchors: Vec<(f32, f32)> = Vec::new();
+        let mut plateau_start = 0.0;
+        for point in kept {
+            let (lat, lon) = point.location;
+            if valid_coordinate(lat, lon)
+                && line.xy.get(line_index) == Some(&line.frame.to_xy(lat, lon))
+            {
+                if let Some(distance) = point.distance {
+                    let meters = line.cum[line_index];
+                    if let Some(last) = anchors.last_mut()
+                        && last.0 == distance
+                    {
+                        // Short plateaus are common around vertices in producer feeds.
+                        // A long one cannot distinguish physically separate passes.
+                        if meters - plateau_start > 40.0 {
+                            return None;
+                        }
+                        last.1 = f32::midpoint(plateau_start, meters);
+                    } else {
+                        plateau_start = meters;
+                        anchors.push((distance, meters));
+                    }
+                }
+                // Polyline also removes near-duplicate points. Advance only when
+                // this vertex survived that pass.
+                line_index += 1;
+            }
+        }
+        let &(first_distance, first_meters) = anchors.first()?;
+        let &(last_distance, last_meters) = anchors.last()?;
+        let scale =
+            f64::from(last_meters - first_meters) / f64::from(last_distance - first_distance);
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        for pair in anchors.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let meters = f64::from(b.1 - a.1);
+            let expected = f64::from(b.0 - a.0) * scale;
+            // Allow rounding and cleaned stop spikes, but reject grossly
+            // inconsistent distance intervals regardless of the chosen units.
+            if (meters - expected).abs() > 30.0 + 4.0 * meters.min(expected) {
+                return None;
+            }
+        }
+        Some(anchors)
+    }
+
+    fn distance_hints(&self, rows: &[StopTimeRow]) -> Vec<u32> {
+        if self.distances.len() < 2 {
+            return Vec::new();
+        }
+        let mut hints = Vec::with_capacity(rows.len());
+        let mut previous = -1.0;
+        for row in rows {
+            let distance = row.shape_dist_traveled;
+            if distance >= 0.0 {
+                if distance < previous {
+                    return Vec::new();
+                }
+                previous = distance;
+            }
+            // Bits give the placement cache a stable key with a canonical NaN
+            // standing for an absent or unbracketed hint.
+            hints.push(self.meters_at(distance).unwrap_or(f32::NAN).to_bits());
+        }
+        if hints.iter().all(|&bits| f32::from_bits(bits).is_nan()) {
+            hints.clear();
+        }
+        hints
+    }
+
+    fn meters_at(&self, distance: f32) -> Option<f32> {
+        let index = self.distances.partition_point(|point| point.0 < distance);
+        let &(upper, end) = self.distances.get(index)?;
+        if distance == upper {
+            return Some(end);
+        }
+        let &(lower, start) = self.distances.get(index.checked_sub(1)?)?;
+        let fraction = (distance - lower) / (upper - lower);
+        Some(start + fraction * (end - start))
+    }
+}
+
+#[derive(Default)]
+struct PatternVariants {
+    by_hints: FxHashMap<Vec<u32>, u32>,
+    placements: Vec<u32>,
+}
+
 struct PatternCompiler<'a> {
     stops: &'a [StopMeta],
     grid: Grid,
-    lines: &'a [Option<Polyline>],
+    lines: &'a [Option<CompiledShape>],
     shape_names: &'a [String],
-    pattern_ids: FxHashMap<(Option<u32>, u32, u8, Vec<u32>), u32>,
-    bin_cache: FxHashMap<(u32, u32, u8), Vec<Bin>>,
+    pattern_ids: FxHashMap<(Option<u32>, u32, u8, StopCalls), PatternVariants>,
+    bin_cache: FxHashMap<(u32, u32, u8, [u32; 2]), Vec<Bin>>,
     seg_ids: FxHashMap<SegKey, u32>,
     patterns: Vec<Pattern>,
     polylines: Vec<Polyline>,
@@ -667,7 +907,7 @@ impl<'a> PatternCompiler<'a> {
     fn new(
         stops: &'a [StopMeta],
         grid: Grid,
-        lines: &'a [Option<Polyline>],
+        lines: &'a [Option<CompiledShape>],
         shape_names: &'a [String],
     ) -> Self {
         Self {
@@ -690,15 +930,25 @@ impl<'a> PatternCompiler<'a> {
         if rows.len() < 2 {
             return None;
         }
-        let stop_list: Vec<u32> = rows.iter().map(|row| row.stop).collect();
+        let calls: StopCalls = rows.iter().map(|row| (row.stop, row.access)).collect();
         let shape = trip
             .shape
             .filter(|shape| self.lines.get(*shape as usize).is_some_and(Option::is_some));
-        let key = (shape, trip.route, trip.direction, stop_list);
-        if let Some(index) = self.pattern_ids.get(&key) {
+        let key = (shape, trip.route, trip.direction, calls);
+        let hints = shape.map_or_else(Vec::new, |shape| {
+            self.lines[shape as usize]
+                .as_ref()
+                .map_or_else(Vec::new, |shape| shape.distance_hints(rows))
+        });
+        if let Some(index) = self
+            .pattern_ids
+            .get(&key)
+            .and_then(|variants| variants.by_hints.get(&hints))
+        {
             return Some(*index);
         }
-        let (shape_key, route, direction, stop_list) = key.clone();
+        let (shape_key, route, direction, _) = key;
+        let (stop_list, access): (Vec<_>, Vec<_>) = key.3.iter().copied().unzip();
 
         // A trip without a shape gets a straight-line path through its stops.
         let (line_index, synthetic) = match shape_key {
@@ -724,10 +974,33 @@ impl<'a> PatternCompiler<'a> {
                 line.frame.to_xy(stop.lat, stop.lon)
             })
             .collect();
-        let stop_s = assign_stop_positions(line, &stop_xy);
+        let stop_s = if hints.is_empty() {
+            assign_stop_positions(line, &stop_xy)
+        } else {
+            let hints: Vec<_> = hints.iter().copied().map(f32::from_bits).collect();
+            crate::geo::assign_stop_positions_with_hints(line, &stop_xy, &hints)
+        };
+        if let Some(variants) = self.pattern_ids.get_mut(&key)
+            && let Some(&index) = variants
+                .placements
+                .iter()
+                .find(|&&index| self.patterns[index as usize].stop_s == stop_s)
+        {
+            variants.by_hints.insert(hints, index);
+            return Some(index);
+        }
         let length_m = line.length();
-        let path = simplify_path(line);
-        let bins = self.bins_for(line_index, route, direction);
+        // Match against the whole shape, but only draw and index passenger streets.
+        let (path, bins) = match passenger_stops(&access) {
+            Some((first, last)) if stop_s[last] > stop_s[first] => {
+                let span = [stop_s[first], stop_s[last]];
+                (
+                    simplify_path(line, span),
+                    self.bins_for(line_index, route, direction, span),
+                )
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
         let shape_id = shape_key
             .and_then(|shape| self.shape_names.get(shape as usize).cloned())
             .unwrap_or_default();
@@ -739,6 +1012,7 @@ impl<'a> PatternCompiler<'a> {
             shape_id,
             headsign: trip.headsign.clone(),
             stops: stop_list,
+            access,
             stop_s,
             length_m,
             trip_count: 0,
@@ -747,7 +1021,9 @@ impl<'a> PatternCompiler<'a> {
             path,
         });
         self.pattern_line.push(line_index);
-        self.pattern_ids.insert(key, index);
+        let variants = self.pattern_ids.entry(key).or_default();
+        variants.placements.push(index);
+        variants.by_hints.insert(hints, index);
         Some(index)
     }
 
@@ -756,42 +1032,39 @@ impl<'a> PatternCompiler<'a> {
             return *index;
         }
         let line = self.lines[shape as usize]
-            .clone()
-            .expect("pattern_for only passes shapes whose line exists");
+            .as_ref()
+            .expect("pattern_for only passes shapes whose line exists")
+            .line
+            .clone();
         let index = self.polylines.len() as u32;
         self.polylines.push(line);
         self.line_ids.insert(shape, index);
         index
     }
 
-    /// Cuts a line into segments for one route and direction. Bins are shared
-    /// by every pattern on the same line, route and direction.
-    fn bins_for(&mut self, line_index: u32, route: u32, direction: u8) -> Vec<Bin> {
-        if let Some(bins) = self.bin_cache.get(&(line_index, route, direction)) {
+    /// Cuts only the passenger portion into street segments, in full-shape coordinates.
+    fn bins_for(&mut self, line_index: u32, route: u32, direction: u8, span: [f32; 2]) -> Vec<Bin> {
+        let key = (line_index, route, direction, span.map(f32::to_bits));
+        if let Some(bins) = self.bin_cache.get(&key) {
             return bins.clone();
         }
         let line = self.polylines[line_index as usize].clone();
-        let (length, step) = (line.length(), 20.0_f32);
-        let mut bins: Vec<Bin> = Vec::new();
-        let mut run_start = 0.0_f32;
-        let mut run_key: Option<SegKey> = None;
-        let mut s = 0.0_f32;
-        while s <= length {
-            let key = self.seg_key(&line, s, route, direction);
-            if run_key != Some(key) {
-                if let Some(previous) = run_key {
-                    self.push_bin(&line, &mut bins, previous, run_start, s);
-                }
-                run_key = Some(key);
+        let [start, end] = span;
+        let mut bins = Vec::new();
+        let mut run_start = start;
+        let mut run_key = self.seg_key(&line, start, route, direction);
+        let mut s = ((start / 20.0).floor() + 1.0) * 20.0;
+        while s < end {
+            let next = self.seg_key(&line, s, route, direction);
+            if run_key != next {
+                self.push_bin(&line, &mut bins, run_key, run_start, s);
+                run_key = next;
                 run_start = s;
             }
-            s += step;
+            s += 20.0;
         }
-        if let Some(previous) = run_key {
-            self.push_bin(&line, &mut bins, previous, run_start, length);
-        }
-        self.bin_cache
-            .insert((line_index, route, direction), bins.clone());
+        self.push_bin(&line, &mut bins, run_key, run_start, end);
+        self.bin_cache.insert(key, bins.clone());
         bins
     }
 
@@ -853,13 +1126,17 @@ impl<'a> PatternCompiler<'a> {
     }
 }
 
-fn path_between(line: &Polyline, s0: f32, s1: f32) -> Vec<[f32; 2]> {
+fn points_between(line: &Polyline, s0: f32, s1: f32) -> Vec<[f32; 2]> {
     let mut points = vec![line.point_at(s0)];
     let first = line.cum.partition_point(|c| *c <= s0);
     let last = line.cum.partition_point(|c| *c < s1);
     points.extend(line.xy.iter().take(last).skip(first).copied());
     points.push(line.point_at(s1));
     points
+}
+
+fn path_between(line: &Polyline, s0: f32, s1: f32) -> Vec<[f32; 2]> {
+    points_between(line, s0, s1)
         .into_iter()
         .map(|xy| {
             let (lat, lon) = line.frame.to_lat_lon(xy);
@@ -869,9 +1146,10 @@ fn path_between(line: &Polyline, s0: f32, s1: f32) -> Vec<[f32; 2]> {
 }
 
 /// Thins a route line for drawing with Douglas-Peucker at about 8 m.
-fn simplify_path(line: &Polyline) -> Vec<[f32; 2]> {
+fn simplify_path(line: &Polyline, [start, end]: [f32; 2]) -> Vec<[f32; 2]> {
+    let points = points_between(line, start, end);
     const TOLERANCE: f32 = 8.0;
-    let count = line.xy.len();
+    let count = points.len();
     let mut keep = vec![false; count];
     keep[0] = true;
     keep[count - 1] = true;
@@ -880,12 +1158,11 @@ fn simplify_path(line: &Polyline) -> Vec<[f32; 2]> {
         if b <= a + 1 {
             continue;
         }
-        let (pa, pb) = (line.xy[a], line.xy[b]);
+        let (pa, pb) = (points[a], points[b]);
         let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
         let length = (dx * dx + dy * dy).sqrt().max(0.001);
         let mut farthest = (a, 0.0_f32);
-        for i in a + 1..b {
-            let p = line.xy[i];
+        for (i, p) in points.iter().enumerate().take(b).skip(a + 1) {
             let offset = ((p[0] - pa[0]) * dy - (p[1] - pa[1]) * dx).abs() / length;
             if offset > farthest.1 {
                 farthest = (i, offset);
@@ -897,7 +1174,7 @@ fn simplify_path(line: &Polyline) -> Vec<[f32; 2]> {
             stack.push((farthest.0, b));
         }
     }
-    line.xy
+    points
         .iter()
         .zip(&keep)
         .filter(|(_, k)| **k)
@@ -983,6 +1260,220 @@ pub(crate) mod fixtures {
 mod tests {
     use super::*;
 
+    const LOOP_DATE: ServiceDate = ServiceDate(20261120);
+    const LOOP_SHAPE: [([f32; 2], f32); 9] = [
+        ([0.0, 0.0], 0.0),
+        ([0.0, 200.0], 200.0),
+        ([200.0, 200.0], 400.0),
+        ([200.0, 0.0], 600.0),
+        ([-200.0, 0.0], 1000.0),
+        ([-200.0, 200.0], 1200.0),
+        ([0.0, 200.0], 1400.0),
+        ([0.0, 700.0], 1900.0),
+        ([0.0, 1200.0], 2400.0),
+    ];
+    const LOOP_START: i32 = 8 * 3600;
+
+    fn loop_schedule(
+        unit: impl Fn(f32) -> f32,
+        shape_distance: impl Fn(usize, f32) -> Option<f32>,
+        trip_terminals: &[(&str, Option<f32>)],
+    ) -> Schedule {
+        let frame = crate::geo::LocalFrame::new(41.9, -87.65);
+        let mut builder = ScheduleBuilder::new("published-distance");
+        builder.add_calendar_date("service", LOOP_DATE.0, 1);
+        builder.add_route(RouteMeta {
+            id: "loop".into(),
+            short_name: "loop".into(),
+            long_name: String::new(),
+            route_type: Some(3),
+            color: String::new(),
+            text_color: String::new(),
+        });
+        for (i, (point, meters)) in LOOP_SHAPE.into_iter().enumerate() {
+            let (lat, lon) = frame.to_lat_lon(point);
+            builder.add_shape_point_with_distance(
+                "shape",
+                i as i32,
+                lat,
+                lon,
+                shape_distance(i, unit(meters)),
+            );
+        }
+        for (i, (point, _)) in LOOP_SHAPE[6..].iter().enumerate() {
+            let (lat, lon) = frame.to_lat_lon(*point);
+            builder.add_stop(StopMeta {
+                id: i.to_string(),
+                code: String::new(),
+                name: String::new(),
+                lat,
+                lon,
+            });
+        }
+        for &(trip, first_distance) in trip_terminals {
+            builder.add_trip(trip, "loop", "service", Some(0), Some("shape"), "");
+            for (i, &(_, meters)) in LOOP_SHAPE[6..].iter().enumerate() {
+                let time = LOOP_START + meters as i32 / 5;
+                let distance = if i == 0 { first_distance } else { Some(meters) };
+                builder.add_stop_time_with_options(
+                    trip,
+                    &i.to_string(),
+                    i as i32,
+                    Some(time),
+                    Some(time),
+                    StopTimeOptions {
+                        shape_dist_traveled: distance.map(&unit),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn published_distances_select_the_passenger_visit_and_split_only_distinct_placements() {
+        for factor in [0.001, 1.0, 3.28084] {
+            let schedule = loop_schedule(
+                |meters| (meters + 90.0) * factor,
+                |i, distance| (i % 2 == 0).then_some(distance),
+                &[
+                    ("early", Some(200.0)),
+                    ("late", Some(1400.0)),
+                    ("same-late", Some(1402.0)),
+                ],
+            );
+            let early = schedule.trips[schedule.trip_lookup["early"] as usize].pattern;
+            let late = schedule.trips[schedule.trip_lookup["late"] as usize].pattern;
+            assert_ne!(early, late, "scale {factor}");
+            assert_eq!(
+                schedule.trips[schedule.trip_lookup["same-late"] as usize].pattern,
+                late
+            );
+            let early = &schedule.patterns[early as usize];
+            let late = &schedule.patterns[late as usize];
+            assert!((early.stop_s[0] - 200.0).abs() < 1.0);
+            assert!((late.stop_s[0] - 1400.0).abs() < 1.0, "{:?}", late.stop_s);
+            assert_eq!(early.stop_s[1..], late.stop_s[1..]);
+            assert!((late.bins[0].s0 - 1400.0).abs() < 1.0);
+
+            let mut library = crate::library::Library::default();
+            let mut meta = schedule.meta();
+            library.add_schedule(&meta);
+            assert_eq!(library.patterns.len(), 2);
+            meta.digest.push_str("-repeat");
+            library.add_schedule(&meta);
+            assert_eq!(library.patterns.len(), 2);
+        }
+    }
+
+    #[test]
+    fn short_published_distance_plateaus_keep_the_shape_calibrated() {
+        let frame = crate::geo::LocalFrame::new(41.9, -87.65);
+        let points =
+            [(0.0, 0.0), (100.0, 1.0), (120.0, 1.0), (220.0, 2.0)].map(|(meters, distance)| {
+                ShapePoint {
+                    sequence: meters as i32,
+                    location: frame.to_lat_lon([meters, 0.0]),
+                    distance: Some(distance),
+                }
+            });
+        let shape = CompiledShape::new(&points).unwrap();
+        assert!((shape.meters_at(1.0).unwrap() - 110.0).abs() < 0.1);
+        assert!((shape.meters_at(1.5).unwrap() - 165.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn dubious_distances_keep_geometric_stop_placement() {
+        for scenario in 0..5 {
+            let start = match scenario {
+                3 => 1450.0, // points beyond the repeated stop
+                4 => 3000.0, // out of range
+                _ => 1400.0,
+            };
+            let schedule = loop_schedule(
+                |meters| meters,
+                |i, distance| match scenario {
+                    0 => None,
+                    1 if i == 3 => Some(50.0),   // not cumulative
+                    2 if i == 7 => Some(2399.0), // implausible local scale
+                    _ => Some(distance),
+                },
+                &[("trip", Some(start))],
+            );
+            assert!(
+                (schedule.patterns[0].stop_s[0] - 200.0).abs() < 1.0,
+                "scenario {scenario}"
+            );
+        }
+        let mut schedule = loop_schedule(
+            |meters| meters,
+            |_, distance| Some(distance),
+            &[("trip", None)],
+        );
+        assert!((schedule.patterns.remove(0).stop_s[0] - 200.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn pullout_past_the_first_stop_does_not_count_as_passenger_service() {
+        use crate::cube::Coverage;
+        use crate::day::process_day;
+        use crate::rt::{RawFix, RtBuffer};
+        use crate::time::Clock;
+
+        let schedule = loop_schedule(
+            |meters| meters / 1000.0,
+            |_, distance| Some(distance),
+            &[("trip", Some(1400.0))],
+        );
+        let frame = crate::geo::LocalFrame::new(41.9, -87.65);
+        let clock = Clock::fixed(-6 * 3600);
+        let mut now = clock.service_origin(LOOP_DATE).unwrap() + i64::from(LOOP_START);
+        let mut buffer = RtBuffer::default();
+        for (i, pair) in LOOP_SHAPE.windows(2).enumerate() {
+            let [(a, s0), (b, s1)] = [pair[0], pair[1]];
+            let steps = ((s1 - s0) / 50.0) as u32;
+            for j in u32::from(i > 0)..=steps {
+                let f = j as f32 / steps as f32;
+                let (lat, lon) =
+                    frame.to_lat_lon([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
+                buffer.push(RawFix {
+                    fetch: now as f64,
+                    timestamp: now as f64,
+                    lat: lat as f32,
+                    lon: lon as f32,
+                    trip_id: Some(b"trip"),
+                    vehicle_id: Some(b"bus"),
+                    route_id: Some(b"loop"),
+                    start_date: None,
+                    start_time: None,
+                    occupancy: -1,
+                    differential: false,
+                });
+                now += 10;
+            }
+        }
+        let day = process_day(
+            &schedule,
+            &mut buffer,
+            LOOP_DATE,
+            &clock,
+            &Coverage::complete(),
+            &[],
+        )
+        .unwrap();
+        let departure = day
+            .events
+            .iter()
+            .find(|event| event.stop_index == 0)
+            .unwrap();
+        assert!(
+            (departure.observed - departure.scheduled).abs() < 15,
+            "{departure:?}"
+        );
+        assert!((930.0..970.0).contains(&day.cube.quality.meters_kept));
+    }
+
     #[test]
     fn parses_overnight_times_and_rejects_invalid_ones() {
         assert_eq!(parse_gtfs_time("25:10:05"), Some(25 * 3600 + 10 * 60 + 5));
@@ -1004,6 +1495,59 @@ mod tests {
             "{:?}",
             pattern.stop_s
         );
+    }
+
+    #[test]
+    fn stop_access_distinguishes_patterns_and_preserves_original_shape_distances() {
+        let template = fixtures::line_route();
+        let mut builder = ScheduleBuilder::new("access");
+        builder.add_route(template.routes[0].clone());
+        for (i, stop) in template.stops.iter().enumerate() {
+            builder.add_stop(stop.clone());
+            builder.add_shape_point("shape", i as i32, stop.lat, stop.lon);
+        }
+        for (trip_id, restrict) in [("through", false), ("short", true)] {
+            builder.add_trip(trip_id, "R1", "weekday", Some(0), Some("shape"), "");
+            for (i, stop) in template.stops.iter().enumerate() {
+                let restricted = restrict && (i == 0 || i == 2 || i == 4);
+                let access = if restricted {
+                    StopAccess::from_gtfs(1, 1)
+                } else {
+                    StopAccess::from_gtfs(2, 3)
+                };
+                builder.add_stop_time_with_options(
+                    trip_id,
+                    &stop.id,
+                    i as i32,
+                    Some(i as i32 * 60),
+                    None,
+                    StopTimeOptions {
+                        access,
+                        timepoint: Some(i == 0),
+                        shape_dist_traveled: Some(i as f32 * 3000.0),
+                    },
+                );
+            }
+        }
+        let schedule = builder.build().unwrap();
+        let through = &schedule.trips[schedule.trip_lookup["through"] as usize];
+        let short = &schedule.trips[schedule.trip_lookup["short"] as usize];
+        assert_ne!(through.pattern, short.pattern);
+        assert!(through.has_timepoints);
+        assert!(!short.has_timepoints);
+        assert_eq!(short.first_pickup_shape_dist, Some(3000.0));
+        let pattern = &schedule.patterns[short.pattern as usize];
+        assert_eq!(pattern.passenger_calls().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(pattern.bins.first().unwrap().s0, pattern.stop_s[1]);
+        assert_eq!(pattern.bins.last().unwrap().s1, pattern.stop_s[3]);
+        let mut library = crate::library::Library::default();
+        library.add_schedule(&schedule.meta());
+        assert_eq!(library.patterns.len(), 2);
+        let shared = &library.patterns[short.pattern as usize];
+        assert_eq!(shared.stop_s[1], 0.0);
+        assert_eq!(shared.stop_s[3], shared.length_m);
+        assert_eq!(shared.bins.first().unwrap().s0, 0.0);
+        assert_eq!(shared.bins.last().unwrap().s1, shared.length_m);
     }
 
     #[test]

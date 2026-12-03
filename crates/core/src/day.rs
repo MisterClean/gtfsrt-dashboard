@@ -8,7 +8,8 @@ use crate::rt::{Descriptor, Fix, NO_START_DATE, RtBuffer};
 use crate::schedule::{Pattern, Schedule, Trip};
 use crate::time::{Clock, SERVICE_HOURS, ServiceDate, service_hour};
 use crate::trace::{
-    Interval, IntervalCounts, TracePoint, TraceRules, crossing_time, intervals, match_fixes,
+    Crossing, Interval, IntervalCounts, PassengerSpan, ServiceTrace, TracePoint, TraceRules,
+    match_fixes_with_passenger_span, service_trace,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -20,14 +21,14 @@ const MAX_HEADWAY_S: f64 = 3600.0;
 const MAX_HEADWAY_FACTOR: f64 = 4.0;
 /// Longer than this in a stop zone is a hold, matching the standstill rule.
 const MAX_STOP_ZONE_S: f64 = 600.0;
-/// How far stop times may be interpolated across a reporting gap.
+/// Maximum reporting gap used for stop events, passenger hours and trip coverage.
 const MAX_EVENT_GAP_S: f32 = 300.0;
 /// A new run of the same trip and vehicle starts after a silence this long,
 /// which separates the same trip ID on consecutive days.
 const RUN_BREAK_S: u32 = 3 * 3600;
 /// A run hours away from a date's scheduled window isn't that date's service.
 const MAX_RUN_FROM_WINDOW_S: i64 = 4 * 3600;
-/// A run must move at least this share of the line to count as observed.
+/// A run must cover at least this share of the passenger portion to count as observed.
 const OBSERVED_COVERAGE: f32 = 0.5;
 
 /// The output of [`process_day`].
@@ -363,30 +364,33 @@ fn add_schedule_totals(
         if !schedule.service_active(trip, date) {
             continue;
         }
-        quality.trips_scheduled += 1;
         let pattern = &schedule.patterns[trip.pattern as usize];
-        let (arrivals, departures) = schedule.trip_times(trip);
-        let (Some(&start), Some(&end)) = (departures.first(), arrivals.last()) else {
+        let Some((first, last)) = pattern.passenger_stops() else {
             continue;
         };
+        quality.trips_scheduled += 1;
+        let (arrivals, departures) = schedule.trip_times(trip);
+        let (start, end) = (departures[first], arrivals[last]);
         acc.route_hour(trip.route, pattern.dir, service_hour(i64::from(start)))
             .trips_scheduled += 1;
-        add_time_by_hour(start, end, |hour, seconds| {
+        add_time_by_hour(f64::from(start), f64::from(end), |hour, seconds| {
             acc.route_hour(trip.route, pattern.dir, hour)
                 .service_seconds_scheduled += seconds;
         });
-        for i in 0..pattern.stops.len() {
-            let time = departures[i];
-            let hour = service_hour(i64::from(time));
-            acc.stop_period(trip.route, pattern.dir, pattern.stops[i], hour)
-                .scheduled += 1;
-            if i + 1 < pattern.stops.len() {
-                by_stop
-                    .entry((trip.route, pattern.dir, pattern.stops[i]))
-                    .or_default()
-                    .push((time, trip_index as u32));
+        for i in first..=last {
+            let stop = pattern.stops[i];
+            if let Some(scheduled) = passenger_stop_time(pattern, arrivals, departures, i, last) {
+                let hour = service_hour(i64::from(scheduled.time));
+                acc.stop_period(trip.route, pattern.dir, stop, hour)
+                    .scheduled += 1;
+                if scheduled.departure {
+                    by_stop
+                        .entry((trip.route, pattern.dir, stop))
+                        .or_default()
+                        .push((scheduled.time, trip_index as u32));
+                }
             }
-            if i + 1 < pattern.stops.len() {
+            if i < last {
                 let seconds = (arrivals[i + 1] - departures[i]).max(0);
                 let meters = pattern.stop_s[i + 1] - pattern.stop_s[i];
                 let middle = i64::from(departures[i]) + i64::from(seconds) / 2;
@@ -417,17 +421,16 @@ fn add_schedule_totals(
 }
 
 /// Splits a span of seconds-from-origin across the hours it covers.
-fn add_time_by_hour(start: i32, end: i32, mut add: impl FnMut(usize, f64)) {
+fn add_time_by_hour(start: f64, end: f64, mut add: impl FnMut(usize, f64)) {
     let mut current = start;
     while current < end {
-        let hour = service_hour(i64::from(current));
-        let boundary = ((hour as i32 + 1) * 3600).max(current + 1);
+        let hour = service_hour(current.floor() as i64);
         let next = if hour + 1 == SERVICE_HOURS {
             end
         } else {
-            boundary.min(end)
+            (((hour + 1) * 3600) as f64).min(end)
         };
-        add(hour, f64::from(next - current));
+        add(hour, next - current);
         current = next;
     }
 }
@@ -464,6 +467,9 @@ fn process_run(
     passes: &mut Vec<Pass>,
 ) {
     let pattern = &schedule.patterns[trip.pattern as usize];
+    let Some(bounds) = PassengerBounds::new(pattern) else {
+        return;
+    };
     let line = &schedule.polylines[schedule.pattern_line[trip.pattern as usize] as usize];
     let route_type = schedule.routes[trip.route as usize].route_type;
     let rules = TraceRules::for_route_type(route_type);
@@ -474,42 +480,65 @@ fn process_run(
         .map(|f| (i64::from(f.time), f.lat, f.lon))
         .collect();
     let expected = |t: i64| expected_position(pattern, departures, t - origin);
-    let trace = match_fixes(line, &fixes, &rules, expected);
+    let passenger_span = PassengerSpan {
+        stop_s: [
+            pattern.stop_s[bounds.first_stop],
+            pattern.stop_s[bounds.last_stop],
+        ],
+        edge_s: [bounds.start_s, bounds.end_s],
+    };
+    let trace =
+        match_fixes_with_passenger_span(line, &fixes, &rules, Some(passenger_span), expected);
     quality.off_route += u64::from(trace.off_route);
     quality.backward += u64::from(trace.backward);
 
     let mut counts = IntervalCounts::default();
-    let kept = intervals(&trace, &rules, &mut counts);
+    let service = service_trace(
+        &trace,
+        bounds.start_s,
+        bounds.end_s,
+        &rules,
+        MAX_EVENT_GAP_S,
+        &mut counts,
+    );
     add_counts(quality, &counts);
 
     let vehicle = run[0].vehicle;
-    for interval in &kept {
+    for interval in &service.speed {
+        // [T8] Each interval is assigned to the hour of its midpoint.
+        let hour = service_hour(interval.midpoint() - origin);
         add_interval(
             pattern,
             trip.route,
             interval,
-            origin,
+            hour,
             rules.stopped_mps,
             acc,
             quality,
         );
-        let hour = service_hour((interval.t0 + interval.t1) / 2 - origin);
         acc.vehicles_seen.insert((trip.route, hour as u8, vehicle));
     }
-    add_occupancy(run, pattern, trip.route, origin, acc);
 
-    let Some((first, last)) = trace.points.first().zip(trace.points.last()) else {
+    let Some((first, last)) = service.coverage.first().zip(service.coverage.last()) else {
         return;
     };
-    let coverage = if pattern.length_m > 0.0 {
-        (last.s - first.s) / pattern.length_m
-    } else {
-        0.0
-    };
+    let coverage = (service.coverage.iter().map(Interval::meters).sum::<f32>()
+        / (bounds.end_s - bounds.start_s))
+        .min(1.0);
+    add_occupancy(
+        run,
+        &trace.points,
+        &service.coverage,
+        pattern,
+        trip.route,
+        origin,
+        acc,
+    );
 
     let trip_row_index = trips.len() as u32;
     let stop_row = stop_passes(
-        &trace.points,
+        &service,
+        bounds,
         schedule,
         (trip_index, trip),
         vehicle,
@@ -522,11 +551,9 @@ fn process_run(
         passes,
     );
 
-    let (Some(&sched_start), Some(&sched_end)) = (departures.first(), arrivals.last()) else {
-        return;
-    };
-    let first_observed = (first.t - origin) as i32;
-    let last_observed = (last.t - origin) as i32;
+    let (sched_start, sched_end) = (departures[bounds.first_stop], arrivals[bounds.last_stop]);
+    let first_observed = (first.t0 - origin as f64).round() as i32;
+    let last_observed = (last.t1 - origin as f64).round() as i32;
     if coverage >= OBSERVED_COVERAGE && acc.trips_seen.insert(trip_index) {
         acc.route_hour(
             trip.route,
@@ -535,10 +562,16 @@ fn process_run(
         )
         .trips_observed += 1;
     }
-    add_time_by_hour(first_observed, last_observed, |hour, seconds| {
-        acc.route_hour(trip.route, pattern.dir, hour)
-            .service_seconds_observed += seconds;
-    });
+    for interval in &service.coverage {
+        add_time_by_hour(
+            interval.t0 - origin as f64,
+            interval.t1 - origin as f64,
+            |hour, seconds| {
+                acc.route_hour(trip.route, pattern.dir, hour)
+                    .service_seconds_observed += seconds;
+            },
+        );
+    }
 
     let row = TripRow {
         pattern: trip.pattern,
@@ -608,7 +641,7 @@ fn add_interval(
     pattern: &Pattern,
     route: u32,
     interval: &Interval,
-    origin: i64,
+    hour: usize,
     stopped_mps: f32,
     acc: &mut Accumulator,
     quality: &mut Quality,
@@ -618,8 +651,6 @@ fn add_interval(
     if seconds <= 0.0 {
         return;
     }
-    // [T8] Each interval is assigned to the hour of its midpoint.
-    let hour = service_hour((interval.t0 + interval.t1) / 2 - origin);
     let stopped = meters / seconds < stopped_mps;
     let row = acc.route_hour(route, pattern.dir, hour);
     row.meters += f64::from(meters);
@@ -671,12 +702,112 @@ fn add_interval(
     }
 }
 
-fn add_occupancy(run: &[Fix], pattern: &Pattern, route: u32, origin: i64, acc: &mut Accumulator) {
-    for fix in run {
-        if (0..9).contains(&fix.occupancy) {
-            let hour = service_hour(i64::from(fix.time) - origin);
+fn add_occupancy(
+    run: &[Fix],
+    points: &[TracePoint],
+    intervals: &[Interval],
+    pattern: &Pattern,
+    route: u32,
+    origin: i64,
+    acc: &mut Accumulator,
+) {
+    let mut fixes = run.iter().peekable();
+    let mut intervals = intervals.iter().peekable();
+    for point in points {
+        let time = point.t as f64;
+        while intervals.peek().is_some_and(|interval| interval.t1 < time) {
+            intervals.next();
+        }
+        let Some(interval) = intervals.peek() else {
+            break;
+        };
+        if interval.t0 > time {
+            continue;
+        }
+        while fixes
+            .peek()
+            .is_some_and(|fix| i64::from(fix.time) < point.t)
+        {
+            fixes.next();
+        }
+        if let Some(fix) = fixes.next_if(|fix| i64::from(fix.time) == point.t)
+            && (0..9).contains(&fix.occupancy)
+        {
+            let hour = service_hour(point.t - origin);
             acc.route_hour(route, pattern.dir, hour).occupancy[fix.occupancy as usize] += 1;
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PassengerBounds {
+    first_stop: usize,
+    last_stop: usize,
+    start_s: f32,
+    end_s: f32,
+}
+
+impl PassengerBounds {
+    fn new(pattern: &Pattern) -> Option<Self> {
+        let (first_stop, last_stop) = pattern.passenger_stops()?;
+        let first_s = pattern.stop_s[first_stop];
+        let last_s = pattern.stop_s[last_stop];
+        // Reserve a measurable interior even for a very short shuttle.
+        let max_radius = (last_s - first_s) / 4.0;
+        let start_s =
+            first_s + stop_radius(pattern, first_stop, first_stop, last_stop).min(max_radius);
+        let end_s = last_s - stop_radius(pattern, last_stop, first_stop, last_stop).min(max_radius);
+        (start_s < end_s).then_some(Self {
+            first_stop,
+            last_stop,
+            start_s,
+            end_s,
+        })
+    }
+}
+
+fn stop_radius(pattern: &Pattern, index: usize, first: usize, last: usize) -> f32 {
+    let position = pattern.stop_s[index];
+    let gap_before = if index > first {
+        position - pattern.stop_s[index - 1]
+    } else {
+        f32::MAX
+    };
+    let gap_after = if index < last {
+        pattern.stop_s[index + 1] - position
+    } else {
+        f32::MAX
+    };
+    STOP_ZONE_M
+        .min(gap_before / 2.0)
+        .min(gap_after / 2.0)
+        .max(1.0)
+}
+
+struct PassengerStopTime {
+    time: i32,
+    departure: bool,
+}
+
+fn passenger_stop_time(
+    pattern: &Pattern,
+    arrivals: &[i32],
+    departures: &[i32],
+    index: usize,
+    last: usize,
+) -> Option<PassengerStopTime> {
+    if index != last && pattern.can_pick_up(index) {
+        Some(PassengerStopTime {
+            time: departures[index],
+            departure: true,
+        })
+    } else if pattern.can_drop_off(index) {
+        Some(PassengerStopTime {
+            time: arrivals[index],
+            departure: false,
+        })
+    } else {
+        None
     }
 }
 
@@ -692,7 +823,8 @@ struct StopSummary {
 /// Finds when the trip passed each stop and records schedule deviation.
 #[allow(clippy::too_many_arguments)]
 fn stop_passes(
-    points: &[TracePoint],
+    service: &ServiceTrace<'_>,
+    bounds: PassengerBounds,
     schedule: &Schedule,
     (trip_index, trip): (u32, &Trip),
     vehicle: u32,
@@ -706,47 +838,39 @@ fn stop_passes(
 ) -> StopSummary {
     let (arrivals, departures) = schedule.trip_times(trip);
     let timepoints = schedule.trip_timepoints(trip);
-    let count = pattern.stops.len();
     let mut summary = StopSummary::default();
-    let mut first_seen: Option<(usize, f64)> = None;
-    let mut last_seen: Option<(usize, f64)> = None;
-    quality.stops_expected += count as u64;
+    let mut first_seen: Option<(usize, Crossing, i32)> = None;
+    let mut last_seen: Option<(usize, Crossing, i32)> = None;
 
-    for i in 0..count {
-        let stop_s = pattern.stop_s[i];
-        let is_last = i + 1 == count;
-        // The zone shrinks where stops are close, so zones never overlap.
-        let gap_before = if i > 0 {
-            stop_s - pattern.stop_s[i - 1]
-        } else {
-            f32::MAX
-        };
-        let gap_after = if is_last {
-            f32::MAX
-        } else {
-            pattern.stop_s[i + 1] - stop_s
-        };
-        let radius = STOP_ZONE_M
-            .min(gap_before / 2.0)
-            .min(gap_after / 2.0)
-            .max(1.0);
-        let enter = crossing_time(points, stop_s - radius, MAX_EVENT_GAP_S);
-        let leave = crossing_time(points, stop_s + radius, MAX_EVENT_GAP_S);
-
-        // Schedule adherence reads the departure, except at the last stop where
-        // a vehicle arrives and goes no further.
-        let (observed, scheduled) = if is_last {
-            (enter, arrivals[i])
-        } else {
-            (leave, departures[i])
-        };
-        let Some(observed) = observed else {
+    for i in pattern.passenger_calls() {
+        let Some(stop_time) =
+            passenger_stop_time(pattern, arrivals, departures, i, bounds.last_stop)
+        else {
             continue;
         };
+        quality.stops_expected += 1;
+        let stop_s = pattern.stop_s[i];
+        let is_first = i == bounds.first_stop;
+        let is_last = i == bounds.last_stop;
+        let radius = stop_radius(pattern, i, bounds.first_stop, bounds.last_stop);
+        let enter = service.crossing(if is_last {
+            bounds.end_s
+        } else {
+            stop_s - radius
+        });
+        let leave = if is_first {
+            service.terminal_departure(bounds.start_s)
+        } else {
+            service.crossing(stop_s + radius)
+        };
+        let Some(observed) = (if stop_time.departure { leave } else { enter }) else {
+            continue;
+        };
+        let scheduled = stop_time.time;
         quality.stops_observed += 1;
-        let seconds_from_origin = observed - origin as f64;
+        let seconds_from_origin = observed.time - origin as f64;
         let deviation = (seconds_from_origin - f64::from(scheduled)).round() as i32;
-        let hour = service_hour(seconds_from_origin as i64);
+        let hour = service_hour(seconds_from_origin.floor() as i64);
         let stop = pattern.stops[i];
 
         // On-time performance is measured at timepoints when the agency marks
@@ -763,12 +887,13 @@ fn stop_passes(
             period.deviation_sum += f64::from(deviation);
             // A vehicle waits at each end of the line by design, and a very long
             // wait mid-route is a hold rather than boarding or queuing.
-            let terminal = i == 0 || is_last;
+            let terminal = is_first || is_last;
             if let (false, Some(a), Some(b)) = (terminal, enter, leave)
-                && b >= a
-                && b - a <= MAX_STOP_ZONE_S
+                && a.section == b.section
+                && b.time >= a.time
+                && b.time - a.time <= MAX_STOP_ZONE_S
             {
-                period.zone_seconds += (b - a) as f32;
+                period.zone_seconds += (b.time - a.time) as f32;
                 period.zone_count += 1;
             }
         }
@@ -782,9 +907,9 @@ fn stop_passes(
             stop_index: i as u16,
             observed: seconds_from_origin.round() as i32,
             scheduled,
+            section: observed.section,
         });
-        // An arrival at the last stop isn't a departure anyone can board.
-        if !is_last {
+        if stop_time.departure {
             passes.push(Pass {
                 route: trip.route,
                 dir: pattern.dir,
@@ -796,26 +921,23 @@ fn stop_passes(
             });
         }
         if first_seen.is_none() {
-            first_seen = Some((i, observed));
+            first_seen = Some((i, observed, scheduled));
         }
-        last_seen = Some((i, observed));
+        last_seen = Some((i, observed, scheduled));
         if is_last {
             summary.end_deviation = Some(deviation);
         }
     }
 
-    if let (Some((first, t0)), Some((last, t1))) = (first_seen, last_seen)
+    if let (Some((first, t0, scheduled_start)), Some((last, t1, scheduled_end))) =
+        (first_seen, last_seen)
         && last > first
+        && t0.section == t1.section
     {
         summary.first_stop = first as u16;
         summary.last_stop = last as u16;
-        summary.observed_run = (t1 - t0).round() as i32;
-        let scheduled_end = if last + 1 == count {
-            arrivals[last]
-        } else {
-            departures[last]
-        };
-        summary.scheduled_run = scheduled_end - departures[first];
+        summary.observed_run = (t1.time - t0.time).round() as i32;
+        summary.scheduled_run = scheduled_end - scheduled_start;
     }
     summary
 }
@@ -917,8 +1039,10 @@ fn scheduled_span(schedule: &Schedule, date: ServiceDate) -> Option<(i32, i32)> 
         if !schedule.service_active(trip, date) {
             continue;
         }
-        let (arrivals, departures) = schedule.trip_times(trip);
-        if let (Some(&start), Some(&end)) = (departures.first(), arrivals.last()) {
+        let pattern = &schedule.patterns[trip.pattern as usize];
+        if let Some((first, last)) = pattern.passenger_stops() {
+            let (arrivals, departures) = schedule.trip_times(trip);
+            let (start, end) = (departures[first], arrivals[last]);
             span = Some(span.map_or((start, end), |(a, b)| (a.min(start), b.max(end))));
         }
     }
@@ -930,6 +1054,7 @@ mod tests {
     use super::*;
     use crate::rt::RawFix;
     use crate::schedule::fixtures::line_route;
+    use crate::schedule::{RouteMeta, ScheduleBuilder, StopAccess, StopMeta, StopTimeOptions};
 
     const DATE: ServiceDate = ServiceDate(20261105); // a Thursday
 
@@ -983,6 +1108,303 @@ mod tests {
         .unwrap()
     }
 
+    const PASSENGER_START: i64 = 7 * 3600 + 10 * 60;
+    const PASSENGER_END: i64 = 7 * 3600 + 40 * 60;
+
+    fn schedule_with_lead_in_and_out() -> Schedule {
+        let stops: Vec<_> = (0..4)
+            .map(|i| {
+                let lat = 43.01 + f64::from(i) * 0.01;
+                let time = PASSENGER_START as i32 + i * 600;
+                (lat, time, time, StopAccess::default())
+            })
+            .collect();
+        terminal_schedule(&stops)
+    }
+
+    fn terminal_schedule(stops: &[(f64, i32, i32, StopAccess)]) -> Schedule {
+        let mut builder = ScheduleBuilder::new("terminal-extensions");
+        builder.add_route(RouteMeta {
+            id: "R".into(),
+            short_name: "1".into(),
+            long_name: String::new(),
+            route_type: Some(3),
+            color: String::new(),
+            text_color: String::new(),
+        });
+        builder.add_shape_point("S", 0, 43.0, -89.0);
+        builder.add_shape_point("S", 1, 43.05, -89.0);
+        builder.add_calendar("D", [true; 7], 20260101, 20261231);
+        builder.add_trip("T", "R", "D", Some(0), Some("S"), "");
+        for (i, &(lat, arrival, departure, access)) in stops.iter().enumerate() {
+            let id = format!("S{i}");
+            builder.add_stop(StopMeta {
+                id: id.clone(),
+                code: String::new(),
+                name: id.clone(),
+                lat,
+                lon: -89.0,
+            });
+            builder.add_stop_time_with_options(
+                "T",
+                &id,
+                i as i32,
+                Some(arrival),
+                Some(departure),
+                StopTimeOptions {
+                    access,
+                    ..Default::default()
+                },
+            );
+        }
+        builder.build().unwrap()
+    }
+
+    fn push_terminal_run_fix(buffer: &mut RtBuffer, time: i64, lat: f64) {
+        let epoch = clock().service_origin(DATE).unwrap() + time;
+        buffer.push(RawFix {
+            fetch: epoch as f64 + 1.0,
+            timestamp: epoch as f64,
+            lat: lat as f32,
+            lon: -89.0,
+            trip_id: Some(b"T"),
+            vehicle_id: Some(b"V"),
+            route_id: Some(b"R"),
+            start_date: None,
+            start_time: None,
+            occupancy: 1,
+            differential: false,
+        });
+    }
+
+    fn run_terminal_day(schedule: &Schedule, buffer: &mut RtBuffer) -> DayResult {
+        process_day(schedule, buffer, DATE, &clock(), &Coverage::complete(), &[]).unwrap()
+    }
+
+    #[test]
+    fn outside_movement_and_waits_do_not_change_passenger_measurements() {
+        let schedule = schedule_with_lead_in_and_out();
+        let start = PASSENGER_START - 480;
+        let end = PASSENGER_END + 480;
+        let simulate = |include_terminal_reports| {
+            let mut buffer = RtBuffer::default();
+            if include_terminal_reports {
+                for (time, lat) in [
+                    (start - 480, 43.0),
+                    (start - 360, 43.0),
+                    (start - 240, 43.004),
+                    (start - 120, 43.01),
+                    (start - 60, 43.01),
+                ] {
+                    push_terminal_run_fix(&mut buffer, time, lat);
+                }
+            }
+            for i in 0..=69 {
+                let time = start + (end - start) * i / 69;
+                let lat = 43.01 + 0.03 * i as f64 / 69.0;
+                push_terminal_run_fix(&mut buffer, time, lat);
+            }
+            if include_terminal_reports {
+                let mut stray = buffer.fixes[0];
+                stray.time = (clock().service_origin(DATE).unwrap() + start + 350) as u32;
+                stray.lon += 0.02;
+                stray.occupancy = 8;
+                buffer.fixes.push(stray);
+                for (offset, lat) in [
+                    (60, 43.04),
+                    (120, 43.04),
+                    (240, 43.045),
+                    (360, 43.05),
+                    (840, 43.05),
+                ] {
+                    push_terminal_run_fix(&mut buffer, end + offset, lat);
+                }
+            }
+            run_terminal_day(&schedule, &mut buffer)
+        };
+        let bare = simulate(false);
+        let extended = simulate(true);
+        assert_eq!(extended.cube.route_hours, bare.cube.route_hours);
+        assert_eq!(extended.cube.seg_hours, bare.cube.seg_hours);
+        assert_eq!(extended.cube.network_vehicles, bare.cube.network_vehicles);
+        assert_eq!(extended.events, bare.events);
+        let trip = &extended.cube.trips[0];
+        let first = &extended.events[0];
+        let last = extended.events.last().unwrap();
+        assert!(trip.complete(), "{trip:?}");
+        assert_eq!(trip.scheduled_run, 1800);
+        assert!((trip.observed_run - 2719).abs() < 5, "{trip:?}");
+        assert!((first.observed - first.scheduled + 459).abs() < 5);
+        assert!((last.observed - last.scheduled - 459).abs() < 5);
+        assert!(extended.cube.quality.seconds_layover > bare.cube.quality.seconds_layover);
+        assert_eq!(extended.cube.quality.off_route, 1);
+        assert_eq!(extended.cube.quality.trips_observed, 1);
+        assert_eq!(extended.cube.quality.trips_complete, 1);
+    }
+
+    #[test]
+    fn terminal_gaps_leave_interior_evidence_without_inventing_stop_events() {
+        let schedule = schedule_with_lead_in_and_out();
+        let mut buffer = RtBuffer::default();
+        push_terminal_run_fix(&mut buffer, PASSENGER_START - 900, 43.005);
+        for i in 0..=25 {
+            push_terminal_run_fix(
+                &mut buffer,
+                PASSENGER_START + i * 60,
+                43.012 + i as f64 * 0.001,
+            );
+        }
+        push_terminal_run_fix(&mut buffer, PASSENGER_END + 600, 43.045);
+        let result = run_terminal_day(&schedule, &mut buffer);
+        let trip = &result.cube.trips[0];
+        assert_eq!((trip.first_stop, trip.last_stop), (1, 2));
+        assert_eq!(trip.first_observed, PASSENGER_START as i32);
+        assert_eq!(trip.last_observed, PASSENGER_START as i32 + 1500);
+        assert_eq!(trip.end_deviation, None);
+        assert_eq!(result.events.len(), 2);
+        assert_eq!(result.cube.quality.trips_observed, 1);
+        assert_eq!(result.cube.quality.trips_complete, 0);
+        assert_eq!(result.cube.quality.pairs_long_gap, 2);
+        let observed_seconds: f64 = result
+            .cube
+            .route_hours
+            .iter()
+            .map(|row| row.service_seconds_observed)
+            .sum();
+        assert_eq!(observed_seconds, 1500.0);
+    }
+
+    #[test]
+    fn deadhead_reports_alone_do_not_make_a_trip_observed() {
+        let schedule = schedule_with_lead_in_and_out();
+        let mut buffer = RtBuffer::default();
+        for i in 0..5 {
+            push_terminal_run_fix(
+                &mut buffer,
+                PASSENGER_END + 60 + i * 30,
+                43.044 + i as f64 * 0.001,
+            );
+        }
+        let result = run_terminal_day(&schedule, &mut buffer);
+        assert!(result.cube.trips.is_empty());
+        assert!(result.events.is_empty());
+        assert_eq!(result.cube.quality.pairs_kept, 0);
+        assert_eq!(result.cube.quality.trips_observed, 0);
+        assert_eq!(result.cube.network_vehicles[7], 0);
+        let hour = result
+            .cube
+            .route_hours
+            .iter()
+            .find(|row| row.hour == 7)
+            .unwrap();
+        assert_eq!(hour.service_seconds_observed, 0.0);
+        assert_eq!(hour.occupancy.iter().sum::<u32>(), 0);
+    }
+
+    #[test]
+    fn operational_stops_do_not_supply_passenger_hours_or_boarding_headways() {
+        let start = PASSENGER_START as i32;
+        let end = PASSENGER_END as i32;
+        let no_service = StopAccess::from_gtfs(1, 1);
+        let schedule = terminal_schedule(&[
+            (43.004, start - 900, start - 900, no_service),
+            (43.010, start, start, StopAccess::from_gtfs(0, 1)),
+            (
+                43.020,
+                start + 500,
+                start + 600,
+                StopAccess::from_gtfs(1, 0),
+            ),
+            (
+                43.030,
+                start + 1200,
+                start + 1200,
+                StopAccess::from_gtfs(2, 0),
+            ),
+            (43.040, end, end + 600, StopAccess::from_gtfs(1, 0)),
+            (43.045, end + 1300, end + 1300, no_service),
+        ]);
+        assert_eq!(scheduled_span(&schedule, DATE), Some((start, end)));
+        let mut acc = Accumulator::default();
+        let by_stop = add_schedule_totals(&schedule, DATE, &mut acc, &mut Quality::default());
+        assert_eq!(by_stop.len(), 2);
+        assert_eq!(by_stop[&(0, 0, 1)], [(start, 0)]);
+        assert_eq!(by_stop[&(0, 0, 3)], [(start + 1200, 0)]);
+
+        let mut buffer = RtBuffer::default();
+        for i in 0..=80 {
+            push_terminal_run_fix(
+                &mut buffer,
+                i64::from(start) - 300 + i * 30,
+                43.005 + i as f64 * 0.0005,
+            );
+        }
+        let result = run_terminal_day(&schedule, &mut buffer);
+        let calls: Vec<_> = result
+            .events
+            .iter()
+            .map(|event| (event.stop_index, event.scheduled))
+            .collect();
+        assert_eq!(
+            calls,
+            [(1, start), (2, start + 500), (3, start + 1200), (4, end)]
+        );
+        let trip = &result.cube.trips[0];
+        assert_eq!((trip.sched_start, trip.sched_end), (start, end));
+        assert_eq!((trip.first_stop, trip.last_stop), (1, 4));
+        assert_eq!(
+            (
+                result.cube.quality.stops_expected,
+                result.cube.quality.stops_observed
+            ),
+            (4, 4)
+        );
+        let scheduled_seconds: f64 = result
+            .cube
+            .route_hours
+            .iter()
+            .map(|row| row.service_seconds_scheduled)
+            .sum();
+        assert_eq!(scheduled_seconds, 1800.0);
+    }
+
+    #[test]
+    fn an_interior_reporting_gap_cannot_supply_coverage_or_connect_two_stop_events() {
+        let schedule = schedule_with_lead_in_and_out();
+        let mut buffer = RtBuffer::default();
+        for i in 0..=30 {
+            push_terminal_run_fix(
+                &mut buffer,
+                PASSENGER_START + i * 60,
+                43.01 + i as f64 * 0.001,
+            );
+        }
+        // Remove seven minutes around the second stop but keep both observed
+        // terminals. An endpoint-only span would still read as complete.
+        let origin = clock().service_origin(DATE).unwrap();
+        buffer.fixes.retain(|fix| {
+            !(origin + PASSENGER_START + 480..=origin + PASSENGER_START + 840)
+                .contains(&i64::from(fix.time))
+        });
+        let result = run_terminal_day(&schedule, &mut buffer);
+        let trip = &result.cube.trips[0];
+        assert!((0.70..0.80).contains(&trip.coverage), "{trip:?}");
+        assert_eq!(trip.observed_run, 0);
+        assert_eq!(result.cube.quality.trips_observed, 1);
+        assert_eq!(result.cube.quality.trips_complete, 0);
+        let calls: Vec<_> = result.events.iter().map(|event| event.stop_index).collect();
+        assert_eq!(calls, [0, 2, 3]);
+        assert_ne!(result.events[0].section, result.events[1].section);
+        assert_eq!(result.events[1].section, result.events[2].section);
+        let hours: f64 = result
+            .cube
+            .route_hours
+            .iter()
+            .map(|row| row.service_seconds_observed)
+            .sum();
+        assert!((1280.0..1310.0).contains(&hours), "{hours}");
+    }
+
     #[test]
     fn a_trip_on_schedule_measures_the_scheduled_speed_and_is_on_time() {
         let mut buffer = RtBuffer::default();
@@ -999,7 +1421,7 @@ mod tests {
             .iter()
             .find(|r| r.hour == 7)
             .unwrap();
-        // 4.45 km in 1200 s is 3.71 m/s. Layover trim removes the terminal wait.
+        // 4.45 km in 1200 s is 3.71 m/s. The service boundaries exclude terminal waiting.
         let speed = row.meters / row.seconds;
         assert!((speed - 3.71).abs() < 0.25, "speed {speed}");
         // Both timepoints fall in the on-time bins (-60 to +300 s).

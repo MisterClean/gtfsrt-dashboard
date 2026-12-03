@@ -66,7 +66,7 @@
           {label: 'On time', value: pct(onTimeOf(r))},
           {label: 'Late', value: pct(lateOf(r))},
           {label: 'Early', value: pct(earlyOf(r))},
-          {note: `${sampleText(r.on_time.total)} departures at timepoints`},
+          {note: `${sampleText(r.on_time.total)} stop events at timepoints`},
         ],
       })),
   );
@@ -109,11 +109,11 @@
   const columns = $derived<Column<RouteScore>[]>([
     {key: 'label', label: 'Route', left: true, value: r => r.label, cell: routeCell, csv: r => r.label},
     {key: 'name', label: 'Name', left: true, wrap: true, value: r => routeName(r.label, r.long_name) || null, format: r => routeName(r.label, r.long_name)},
-    {key: 'ontime', label: 'On time', title: `Departures at timepoints ${windowText}. Shown from ${MIN_EVENTS} departures; * marks a low sample.`, value: onTimeOf, format: r => shownPct(onTimeOf(r), r.on_time.total)},
+    {key: 'ontime', label: 'On time', title: `Stop events at timepoints ${windowText}. Shown from ${MIN_EVENTS} events; * marks a low sample.`, value: onTimeOf, format: r => shownPct(onTimeOf(r), r.on_time.total)},
     {key: 'late', label: 'Late', descending: true, value: lateOf, format: r => shownPct(lateOf(r), r.on_time.total)},
     {key: 'early', label: 'Early', descending: true, value: earlyOf, format: r => shownPct(earlyOf(r), r.on_time.total)},
     {key: 'dev', label: 'Mean deviation', csvLabel: 'Mean deviation, min', title: 'Average time from schedule, in minutes and seconds. Positive means late.', descending: true, value: r => asMinutes(r.mean_deviation_s), format: r => deviation(r.mean_deviation_s)},
-    {key: 'timed', label: 'Timed departures (n)', title: 'Departures at timepoints behind the on-time shares', descending: true, value: r => r.on_time.total, format: r => int(r.on_time.total)},
+    {key: 'timed', label: 'Timed stop events (n)', title: 'Stop events at timepoints behind the on-time shares', descending: true, value: r => r.on_time.total, format: r => int(r.on_time.total)},
     {key: 'bunched', label: 'Bunched', title: 'Vehicles arriving within a quarter of the scheduled headway. Frequent service only.', descending: true, value: r => r.headways?.bunched ?? null, format: r => headwayPct(r, r.headways?.bunched)},
     {key: 'gapped', label: 'After a gap', title: `Vehicles arriving more than one and a half scheduled headways after the one before. Frequent service only. ${DEFINITIONS.gapFloor}`, descending: true, value: r => r.headways?.gapped ?? null, format: r => headwayPct(r, r.headways?.gapped)},
     {key: 'wait', label: 'Wait assessment', title: 'Headways no more than three minutes over schedule. Frequent service only.', value: r => r.headways?.wait_ok ?? null, format: r => headwayPct(r, r.headways?.wait_ok)},
@@ -208,7 +208,7 @@
       <div class="section-head">
         <div>
           <h2>Keeping to the schedule</h2>
-          <p class="note">Departures at the stops agencies mark as timepoints. On time here means {windowText}. Hours with fewer than {MIN_EVENTS} departures are left out.</p>
+          <p class="note">Pickup departures and drop-off arrivals at passenger timepoints. On time here means {windowText}. Hours with fewer than {MIN_EVENTS} events are left out.</p>
         </div>
       </div>
       <div class="pair wide-left">
@@ -225,15 +225,15 @@
 
     <section class="section">
       <div class="section-head">
-        <div><h2>Which routes</h2><p class="note">Worst first. Choose a route to open it. Routes need at least {MIN_EVENTS} timed departures or headways to be ranked here, and show "{TOO_FEW}" below that; every route is in the table below. * marks fewer than {SOLID_EVENTS}.</p></div>
+        <div><h2>Which routes</h2><p class="note">Worst first. Choose a route to open it. Routes need at least {MIN_EVENTS} timed stop events or headways to be ranked here, and show "{TOO_FEW}" below that; every route is in the table below. * marks fewer than {SOLID_EVENTS}.</p></div>
       </div>
       <div class="pair">
         <figure>
-          <figcaption><h3><Term topic="ontime">On-time departures</Term></h3></figcaption>
+          <figcaption><h3><Term topic="ontime">On-time performance</Term></h3></figcaption>
           {#if onTimeRows.length}
             <RankedBars rows={onTimeRows} color="var(--blue)" max={1} label="Routes ranked by on-time share, worst first" onselect={id => app.go('route', id)} />
           {:else}
-            <p class="note">No route has at least {MIN_EVENTS} timed departures in this selection.</p>
+            <p class="note">No route has at least {MIN_EVENTS} timed stop events in this selection.</p>
           {/if}
         </figure>
         <figure>

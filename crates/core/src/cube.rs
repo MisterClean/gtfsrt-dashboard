@@ -9,7 +9,7 @@ use crate::time::{SERVICE_HOURS, ServiceDate};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a calculation changes, which invalidates cached days.
-pub const METRIC_VERSION: u32 = 4;
+pub const METRIC_VERSION: u32 = 5;
 
 /// Upper edges in seconds of the schedule-deviation bins. Reports can apply any
 /// on-time window whose edges fall on these boundaries.
@@ -217,6 +217,8 @@ pub struct StopEvent {
     /// Seconds from the GTFS origin of the service date.
     pub observed: i32,
     pub scheduled: i32,
+    /// Continuous section of the run. Different sections have an unsupported pair between them.
+    pub section: u32,
 }
 
 /// The funnel from raw rows to measured intervals. Counts are for one day.

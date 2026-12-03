@@ -234,6 +234,8 @@ export interface StringLineTrip {
   vehicle: string;
   deviation_end_s: number | null;
   observed: [number, number][];
+  observed_sections?: number[];
+  boarding?: boolean[];
   scheduled: [number, number][];
 }
 

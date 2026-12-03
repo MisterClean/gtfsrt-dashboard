@@ -57,6 +57,7 @@
     const byStop = new Map<string, {trip: number; point: number; observed: number; scheduled: number}[]>();
     data.trips.forEach((trip, tripIndex) => {
       trip.observed.forEach(([t, s], point) => {
+        if (trip.boarding?.[point] === false) return;
         const key = s.toFixed(1);
         const list = byStop.get(key) ?? [];
         list.push({trip: tripIndex, point, observed: t, scheduled: trip.scheduled[point]?.[0] ?? t});
@@ -81,12 +82,14 @@
   });
 
   /**
-   * Whether two neighbouring points could be one vehicle moving. Trips on other
-   * patterns share only some stops with the main line, and a stop the line passes
-   * twice maps to one position, so joining every point would draw vehicles jumping
-   * the length of the route.
+   * Whether the line can connect two neighbouring points. The engine identifies
+   * gaps in observed movement. The speed check also guards against jumps between
+   * shared stops when another pattern takes a different path.
    */
-  function plausible(a: [number, number], b: [number, number]) {
+  function canConnect(points: [number, number][], sections: number[] | undefined, index: number) {
+    if (index === 0 || sections?.[index - 1] !== sections?.[index]) return false;
+    const a = points[index - 1];
+    const b = points[index];
     const elapsed = b[0] - a[0];
     const moved = b[1] - a[1];
     if (moved < -30) return false;
@@ -170,7 +173,7 @@
     context.strokeStyle = ink;
     context.lineWidth = 1.25;
     context.globalAlpha = 0.85;
-    for (const trip of data.trips) drawLine(context, trip.observed);
+    for (const trip of data.trips) drawLine(context, trip.observed, trip.observed_sections);
     context.globalAlpha = 1;
 
     context.strokeStyle = cssVar('--orange');
@@ -180,7 +183,7 @@
       if (!flagged) return;
       context.beginPath();
       trip.observed.forEach(([t, s], point) => {
-        if (point > 0 && flagged.has(point) && flagged.has(point - 1) && plausible(trip.observed[point - 1], [t, s])) {
+        if (flagged.has(point) && flagged.has(point - 1) && canConnect(trip.observed, trip.observed_sections, point)) {
           const [pt, ps] = trip.observed[point - 1];
           context.moveTo(x(pt), y(ps));
           context.lineTo(x(t), y(s));
@@ -196,17 +199,17 @@
       drawLine(context, trip.scheduled);
       context.strokeStyle = ink;
       context.lineWidth = 2.75;
-      drawLine(context, trip.observed);
+      drawLine(context, trip.observed, trip.observed_sections);
     }
     context.restore();
   }
 
-  function drawLine(context: CanvasRenderingContext2D, points: [number, number][]) {
+  function drawLine(context: CanvasRenderingContext2D, points: [number, number][], sections?: number[]) {
     if (points.length < 2) return;
     context.beginPath();
     points.forEach((point, index) => {
       const [t, s] = point;
-      if (index === 0 || !plausible(points[index - 1], point)) context.moveTo(x(t), y(s));
+      if (!canConnect(points, sections, index)) context.moveTo(x(t), y(s));
       else context.lineTo(x(t), y(s));
     });
     context.stroke();
@@ -231,7 +234,7 @@
     data.trips.forEach((trip, index) => {
       const points = trip.observed;
       for (let i = 1; i < points.length; i += 1) {
-        if (!plausible(points[i - 1], points[i])) continue;
+        if (!canConnect(points, trip.observed_sections, i)) continue;
         const ax = x(points[i - 1][0]);
         const bx = x(points[i][0]);
         if (Math.max(ax, bx) < px - bestDistance || Math.min(ax, bx) > px + bestDistance) continue;

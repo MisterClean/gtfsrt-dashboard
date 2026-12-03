@@ -4,7 +4,7 @@
 //! forward with the vehicle, which keeps the match on the correct pass of a loop
 //! or out-and-back shape. Progress then only ever goes forward.
 
-use crate::geo::{Polyline, Projection, chord_m};
+use crate::geo::{Polyline, Projection, chord_m, distance};
 
 /// The rules applied before an interval counts toward speed. The tags match the
 /// thresholds documented in the CTA scorecard and `docs/metrics.md`.
@@ -12,9 +12,6 @@ use crate::geo::{Polyline, Projection, chord_m};
 pub struct TraceRules {
     /// Fixes farther than this from the line are treated as off-route.
     pub max_offset_m: f32,
-    /// \[T1\] Layover trim: measure from the first fix this far past the start
-    /// of the trace, up to the first fix this close to its furthest point.
-    pub layover_trim_m: f32,
     /// \[T2\] A run of pairs moving no more than `standstill_move_m` that lasts at
     /// least `standstill_s` is a hold or a parked bus, not traffic.
     pub standstill_move_m: f32,
@@ -40,7 +37,6 @@ impl TraceRules {
         );
         Self {
             max_offset_m: 120.0,
-            layover_trim_m: 152.4,
             standstill_move_m: 30.48,
             standstill_s: 600.0,
             max_gap_s: 180.0,
@@ -72,6 +68,16 @@ pub struct Trace {
 const EARLIER_PASS_SLACK_M: f32 = 25.0;
 /// Two traces progressing within this distance are equally good explanations.
 const PROGRESS_TIE_M: f32 = 50.0;
+/// Maximum apparent advance of an isolated GPS excursion across a terminal edge.
+const MAX_TERMINAL_EXCURSION_M: f32 = 60.0;
+/// The following report must return to the same staging position.
+const TERMINAL_RETURN_M: f32 = 15.0;
+
+#[derive(Clone, Copy)]
+pub(crate) struct PassengerSpan {
+    pub stop_s: [f32; 2],
+    pub edge_s: [f32; 2],
+}
 
 /// Fixes must already be sorted by time and unique per time.
 ///
@@ -84,6 +90,18 @@ pub fn match_fixes(
     line: &Polyline,
     fixes: &[(i64, f32, f32)],
     rules: &TraceRules,
+    expected_s: impl Fn(i64) -> Option<f32>,
+) -> Trace {
+    match_fixes_with_passenger_span(line, fixes, rules, None, expected_s)
+}
+
+/// The passenger span supplies the last stop for the terminal-hook projection.
+/// The full line remains available to follow movement on either side of service.
+pub(crate) fn match_fixes_with_passenger_span(
+    line: &Polyline,
+    fixes: &[(i64, f32, f32)],
+    rules: &TraceRules,
+    passenger_span: Option<PassengerSpan>,
     expected_s: impl Fn(i64) -> Option<f32>,
 ) -> Trace {
     for (index, &(t, lat, lon)) in fixes.iter().enumerate() {
@@ -101,7 +119,7 @@ pub fn match_fixes(
             |pass: Projection| expected.map_or(pass.s, |s| (pass.s - s).abs());
         let mut best: Option<(Trace, Projection)> = None;
         for pass in passes {
-            let candidate = follow_from(line, &fixes[index..], pass, rules);
+            let candidate = follow_from(line, &fixes[index..], pass, rules, passenger_span);
             let better = best.as_ref().is_none_or(|(current, current_pass)| {
                 match candidate.off_route.cmp(&current.off_route) {
                     std::cmp::Ordering::Less => true,
@@ -145,6 +163,7 @@ fn follow_from(
     fixes: &[(i64, f32, f32)],
     start: Projection,
     rules: &TraceRules,
+    passenger_span: Option<PassengerSpan>,
 ) -> Trace {
     let mut trace = Trace::default();
     let &(t0, lat0, lon0) = &fixes[0];
@@ -155,7 +174,7 @@ fn follow_from(
         lon: lon0,
     });
     let mut previous = (t0, start.s);
-    for &(t, lat, lon) in &fixes[1..] {
+    for (index, &(t, lat, lon)) in fixes.iter().enumerate().skip(1) {
         // A frozen GPS unit can repeat an old fix. Time must also move forward.
         if t < previous.0 {
             continue;
@@ -163,18 +182,37 @@ fn follow_from(
         let point = line.frame.to_xy(f64::from(lat), f64::from(lon));
         let elapsed = (t - previous.0) as f32;
         let reach = rules.max_speed_mps * elapsed + 200.0;
+        let terminal = match passenger_span {
+            None => Some(line.length()),
+            // Demand progress through the run before using this exception on
+            // a short loop whose origin may also be near its final stop.
+            Some(span) if previous.1 >= f32::midpoint(span.stop_s[0], span.stop_s[1]) => {
+                Some(span.stop_s[1])
+            }
+            Some(_) => None,
+        };
         let found = line
-            .earliest_pass_in_window(
+            .earliest_pass_in_window_with_terminal(
                 point,
                 previous.1 - 60.0,
                 previous.1 + reach,
                 EARLIER_PASS_SLACK_M,
+                terminal,
             )
             .filter(|fit| fit.offset <= rules.max_offset_m);
         let Some(found) = found else {
             trace.off_route += 1;
             continue;
         };
+        if let Some(span) = passenger_span
+            && let Some(&next) = fixes.get(index + 1)
+            && fixes[index - 1].0 == previous.0
+            && let Some(last) = trace.points.last()
+            && is_terminal_excursion(line, last, (t, found.s), next, span, rules)
+        {
+            trace.backward += 1;
+            continue;
+        }
         if found.s < previous.1 - 30.0 {
             trace.backward += 1;
         }
@@ -185,11 +223,46 @@ fn follow_from(
     trace
 }
 
-/// One interval that passed every rule.
+fn is_terminal_excursion(
+    line: &Polyline,
+    last: &TracePoint,
+    (time, projected): (i64, f32),
+    (next_time, next_lat, next_lon): (i64, f32, f32),
+    span: PassengerSpan,
+    rules: &TraceRules,
+) -> bool {
+    if projected - last.s > MAX_TERMINAL_EXCURSION_M
+        || (next_time - last.t) as f32 > rules.max_gap_s
+    {
+        return false;
+    }
+    let Some(edge) = span
+        .edge_s
+        .into_iter()
+        .find(|&edge| last.s < edge && projected >= edge)
+    else {
+        return false;
+    };
+    let previous = line.frame.to_xy(f64::from(last.lat), f64::from(last.lon));
+    let next = line.frame.to_xy(f64::from(next_lat), f64::from(next_lon));
+    if distance(previous, next) > TERMINAL_RETURN_M {
+        return false;
+    }
+    let before = line.nearest_in_window(next, last.s - TERMINAL_RETURN_M, edge);
+    let reach = rules.max_speed_mps * (next_time - time) as f32 + 200.0;
+    let ahead = line.nearest_in_window(next, edge, projected + reach);
+    // A genuine terminal loop can return the vehicle near the previous fix.
+    // Keep the crossing if the next report also fits the line beyond the edge.
+    before.is_some_and(|before| {
+        before.s < edge && ahead.is_none_or(|ahead| ahead.offset > before.offset + 5.0)
+    })
+}
+
+/// One interval supported by two GPS fixes, possibly clipped at a service boundary.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Interval {
-    pub t0: i64,
-    pub t1: i64,
+    pub t0: f64,
+    pub t1: f64,
     pub s0: f32,
     pub s1: f32,
 }
@@ -200,6 +273,31 @@ impl Interval {
     }
     pub fn meters(&self) -> f32 {
         self.s1 - self.s0
+    }
+
+    pub fn midpoint(&self) -> i64 {
+        f64::midpoint(self.t0, self.t1).floor() as i64
+    }
+
+    fn time_at(&self, s: f32) -> f64 {
+        let fraction = f64::from(s - self.s0) / f64::from(self.meters());
+        self.t0 + (self.t1 - self.t0) * fraction
+    }
+
+    fn clipped(self, start: f32, end: f32) -> Option<Self> {
+        if self.s1 <= start || self.s0 >= end || start >= end {
+            return None;
+        }
+        let mut clipped = self;
+        if self.s0 < start {
+            clipped.s0 = start;
+            clipped.t0 = self.time_at(start);
+        }
+        if self.s1 > end {
+            clipped.s1 = end;
+            clipped.t1 = self.time_at(end);
+        }
+        Some(clipped)
     }
 }
 
@@ -218,69 +316,151 @@ pub struct IntervalCounts {
     pub standstill_s: f32,
 }
 
-/// Applies \[T1\]–\[T6\] and returns the intervals that count toward speed.
-pub fn intervals(trace: &Trace, rules: &TraceRules, counts: &mut IntervalCounts) -> Vec<Interval> {
-    let points = &trace.points;
-    if points.len() < 2 {
-        return Vec::new();
-    }
-    let first_s = points[0].s;
-    let last_s = points[points.len() - 1].s;
-    // [T1] Layover trim. A trace that never leaves the trim zone keeps nothing.
-    let start = points
-        .iter()
-        .position(|p| p.s > first_s + rules.layover_trim_m);
-    let end = points
-        .iter()
-        .position(|p| p.s >= last_s - rules.layover_trim_m);
-    let (Some(start), Some(end)) = (start, end) else {
-        counts.pairs += points.len() as u32 - 1;
-        counts.layover += points.len() as u32 - 1;
-        return Vec::new();
-    };
-    // Include the pair crossing out of the start zone so distance isn't lost.
-    let start = start.saturating_sub(1);
+/// Supported passenger travel, plus the matched fixes needed to time stop passes.
+pub struct ServiceTrace<'a> {
+    points: &'a [TracePoint],
+    sections: Vec<u32>,
+    pub coverage: Vec<Interval>,
+    pub speed: Vec<Interval>,
+}
 
-    let mut kept: Vec<Interval> = Vec::with_capacity(end.saturating_sub(start));
-    for (index, pair) in points.windows(2).enumerate() {
+#[derive(Clone, Copy)]
+pub struct Crossing {
+    pub time: f64,
+    /// Crossings with a different section have an unsupported pair between them.
+    pub section: u32,
+}
+
+impl ServiceTrace<'_> {
+    /// The first supported crossing of a zone edge. The bracketing pair can start
+    /// before service begins or end after it ends.
+    pub fn crossing(&self, target: f32) -> Option<Crossing> {
+        let index = self.points.partition_point(|p| p.s < target);
+        self.crossing_at(index, target)
+    }
+
+    /// At the origin terminal, wait until progress moves beyond the zone. A fix
+    /// exactly on the edge can be followed by more terminal staging.
+    pub fn terminal_departure(&self, target: f32) -> Option<Crossing> {
+        let index = self.points.partition_point(|p| p.s <= target);
+        self.crossing_at(index, target)
+    }
+
+    fn crossing_at(&self, index: usize, target: f32) -> Option<Crossing> {
+        let previous = index.checked_sub(1)?;
+        let after = self.points.get(index)?;
+        let section = self.sections[index];
+        if self.sections[previous] != section {
+            return None;
+        }
+        Some(Crossing {
+            time: interval(self.points[previous], *after).time_at(target),
+            section,
+        })
+    }
+}
+
+/// Validate the original pairs before clipping. A short fragment of a jump or
+/// reporting gap does not become reliable just because it crosses a boundary.
+pub fn service_trace<'a>(
+    trace: &'a Trace,
+    start: f32,
+    end: f32,
+    rules: &TraceRules,
+    max_event_gap_s: f32,
+    counts: &mut IntervalCounts,
+) -> ServiceTrace<'a> {
+    let points = &trace.points;
+    let mut sections = Vec::with_capacity(points.len());
+    sections.push(0);
+    let mut coverage = Vec::new();
+    let mut speed = Vec::new();
+    let mut section = 0;
+    for pair in points.windows(2) {
         counts.pairs += 1;
         let (a, b) = (pair[0], pair[1]);
-        let seconds = (b.t - a.t) as f32;
-        if index < start || index >= end {
+        let full = interval(a, b);
+        let seconds = full.seconds();
+        let clipped = full.clipped(start, end);
+        let failure = pair_failure(a, b, &full, rules);
+        if seconds > max_event_gap_s || failure.is_some() {
+            section += 1;
+        } else if let Some(clipped) = clipped {
+            coverage.push(clipped);
+        }
+        sections.push(section);
+
+        let Some(clipped) = clipped else {
             counts.layover += 1;
             counts.layover_s += seconds;
             continue;
-        }
-        if seconds <= 0.0 {
-            continue;
-        }
+        };
         if seconds > rules.max_gap_s {
             counts.long_gap += 1;
             continue;
         }
-        let meters = b.s - a.s;
-        let crow = chord_m(
-            f64::from(a.lat),
-            f64::from(a.lon),
-            f64::from(b.lat),
-            f64::from(b.lon),
-        ) as f32;
-        if meters > rules.geometry_factor * crow + rules.geometry_slack_m {
-            counts.geometry += 1;
-            continue;
+        match failure {
+            Some(PairFailure::Time) => continue,
+            Some(PairFailure::Geometry) => {
+                counts.geometry += 1;
+                continue;
+            }
+            Some(PairFailure::TooFast) => {
+                counts.too_fast += 1;
+                continue;
+            }
+            None => {}
         }
-        if meters / seconds > rules.max_speed_mps {
-            counts.too_fast += 1;
-            continue;
-        }
-        kept.push(Interval {
-            t0: a.t,
-            t1: b.t,
-            s0: a.s,
-            s1: b.s,
-        });
+        counts.layover_s += (seconds - clipped.seconds()).max(0.0);
+        speed.push(clipped);
     }
-    remove_standstills(kept, rules, counts)
+    ServiceTrace {
+        points,
+        sections,
+        coverage,
+        speed: remove_standstills(speed, rules, counts),
+    }
+}
+
+fn interval(a: TracePoint, b: TracePoint) -> Interval {
+    Interval {
+        t0: a.t as f64,
+        t1: b.t as f64,
+        s0: a.s,
+        s1: b.s,
+    }
+}
+
+enum PairFailure {
+    Time,
+    Geometry,
+    TooFast,
+}
+
+fn pair_failure(
+    a: TracePoint,
+    b: TracePoint,
+    interval: &Interval,
+    rules: &TraceRules,
+) -> Option<PairFailure> {
+    let seconds = interval.seconds();
+    if seconds <= 0.0 {
+        return Some(PairFailure::Time);
+    }
+    let meters = interval.meters();
+    let crow = chord_m(
+        f64::from(a.lat),
+        f64::from(a.lon),
+        f64::from(b.lat),
+        f64::from(b.lon),
+    ) as f32;
+    if meters > rules.geometry_factor * crow + rules.geometry_slack_m {
+        return Some(PairFailure::Geometry);
+    }
+    if meters / seconds > rules.max_speed_mps {
+        return Some(PairFailure::TooFast);
+    }
+    None
 }
 
 /// \[T2\] Drops runs of near-stationary pairs long enough to be a hold. Ordinary
@@ -307,6 +487,12 @@ fn remove_standstills(
         *run_seconds = 0.0;
     };
     for interval in kept {
+        if run
+            .last()
+            .is_some_and(|previous| previous.t1 != interval.t0)
+        {
+            flush(&mut run, &mut run_seconds, &mut output, counts);
+        }
         if interval.meters() <= rules.standstill_move_m {
             run_seconds += interval.seconds();
             run.push(interval);
@@ -318,29 +504,6 @@ fn remove_standstills(
     flush(&mut run, &mut run_seconds, &mut output, counts);
     counts.kept += output.len() as u32;
     output
-}
-
-/// The first time the trace reaches `target`, interpolated between fixes.
-/// `None` when the trace starts past the target, never reaches it, or when the
-/// bracketing fixes are further apart than `max_gap_s`.
-pub fn crossing_time(points: &[TracePoint], target: f32, max_gap_s: f32) -> Option<f64> {
-    let index = points.partition_point(|p| p.s < target);
-    let after = points.get(index)?;
-    if index == 0 {
-        return None;
-    }
-    let before = points[index - 1];
-    let elapsed = (after.t - before.t) as f32;
-    if elapsed > max_gap_s {
-        return None;
-    }
-    let span = after.s - before.s;
-    let fraction = if span > 0.0 {
-        (target - before.s) / span
-    } else {
-        0.0
-    };
-    Some(before.t as f64 + f64::from(fraction) * f64::from(elapsed))
 }
 
 #[cfg(test)]
@@ -461,29 +624,137 @@ mod tests {
     }
 
     #[test]
-    fn the_layover_at_each_end_is_excluded_from_measured_time() {
+    fn a_passenger_terminal_hook_times_arrival_before_pull_in_even_with_a_shape_tail() {
+        let frame = crate::geo::LocalFrame::new(43.0, -89.0);
+        let mut fixes: Vec<_> = (0..=30)
+            .map(|i| {
+                let (lat, lon) = frame.to_lat_lon([0.0, 50.0 * i as f32]);
+                (i64::from(i) * 20, lat as f32, lon as f32)
+            })
+            .collect();
+        for (time, xy) in [
+            (620, [15.0, 1500.0]),
+            (640, [15.0, 1450.0]), // stops 10 m short of the terminal
+            (660, [15.0, 1450.0]),
+            (680, [15.0, 1450.0]),
+            (700, [15.0, 1450.0]),
+            (720, [75.0, 1440.0]),
+        ] {
+            let (lat, lon) = frame.to_lat_lon(xy);
+            fixes.push((time, lat as f32, lon as f32));
+        }
+        for with_tail in [false, true] {
+            let mut shape = vec![[0.0, 0.0], [0.0, 1500.0], [15.0, 1500.0], [15.0, 1440.0]];
+            if with_tail {
+                shape.push([515.0, 1440.0]);
+            }
+            let shape: Vec<_> = shape.into_iter().map(|xy| frame.to_lat_lon(xy)).collect();
+            let line = Polyline::from_lat_lon(&shape).unwrap();
+            let final_stop = line.cum[3];
+            let trace = match_fixes_with_passenger_span(
+                &line,
+                &fixes,
+                &rules(),
+                Some(PassengerSpan {
+                    stop_s: [0.0, final_stop],
+                    edge_s: [25.0, final_stop - 25.0],
+                }),
+                |_| None,
+            );
+            let end = final_stop - 25.0;
+            let service = service_trace(
+                &trace,
+                25.0,
+                end,
+                &rules(),
+                300.0,
+                &mut IntervalCounts::default(),
+            );
+            let arrival = service.crossing(end).unwrap().time;
+            assert!(
+                (631.0..635.0).contains(&arrival),
+                "tail {with_tail}, arrival {arrival}"
+            );
+            assert_eq!(service.speed.last().unwrap().t1, arrival);
+        }
+    }
+
+    #[test]
+    fn terminal_noise_on_a_short_loop_does_not_trigger_the_lookahead() {
+        let frame = crate::geo::LocalFrame::new(43.0, -89.0);
+        let shape = [
+            [0.0, 0.0],
+            [0.0, 60.0],
+            [15.0, 60.0],
+            [15.0, 0.0],
+            [-500.0, 0.0],
+        ]
+        .map(|xy| frame.to_lat_lon(xy));
+        let line = Polyline::from_lat_lon(&shape).unwrap();
+        let final_stop = line.cum[3];
+        for stationary_x in [0.0, 15.0] {
+            let fixes = [stationary_x, 12.0, 14.0, 8.0].map(|x| frame.to_lat_lon([x, 0.0]));
+            let fixes: Vec<_> = fixes
+                .into_iter()
+                .enumerate()
+                .map(|(i, (lat, lon))| (i as i64 * 20, lat as f32, lon as f32))
+                .collect();
+            let trace = match_fixes_with_passenger_span(
+                &line,
+                &fixes,
+                &rules(),
+                Some(PassengerSpan {
+                    stop_s: [0.0, final_stop],
+                    edge_s: [25.0, final_stop - 25.0],
+                }),
+                |_| Some(if stationary_x == 0.0 { 0.0 } else { final_stop }),
+            );
+            let service = service_trace(
+                &trace,
+                25.0,
+                final_stop - 25.0,
+                &rules(),
+                300.0,
+                &mut IntervalCounts::default(),
+            );
+            assert!(
+                service.coverage.is_empty(),
+                "position {stationary_x}, trace {trace:?}"
+            );
+            assert!(service.terminal_departure(25.0).is_none());
+            assert!(service.crossing(final_stop - 25.0).is_none());
+        }
+    }
+
+    #[test]
+    fn terminal_staging_and_travel_beyond_service_are_excluded_symmetrically() {
         let trace = Trace {
             points: vec![
                 point(0, 0.0),
-                point(300, 5.0),   // sitting at the terminal
-                point(320, 200.0), // leaves the trim zone
-                point(340, 400.0),
-                point(360, 600.0),
-                point(380, 790.0), // reaches the end zone
-                point(900, 795.0), // layover at the far terminal
+                point(20, 50.0),
+                point(140, 100.0), // reaches the start boundary
+                point(200, 100.0), // stages exactly at the boundary
+                point(220, 250.0),
+                point(240, 550.0),
+                point(260, 850.0), // crosses the end boundary at 700 m
+                point(380, 850.0),
+                point(400, 900.0),
             ],
             ..Trace::default()
         };
         let mut counts = IntervalCounts::default();
-        let kept = intervals(&trace, &rules(), &mut counts);
+        let service = service_trace(&trace, 100.0, 700.0, &rules(), 300.0, &mut counts);
+        assert_eq!(service.speed.first().unwrap().t0, 200.0);
+        assert_eq!(service.speed.last().unwrap().t1, 250.0);
         assert_eq!(
-            kept.first().unwrap().t0,
-            300,
-            "keeps the pair leaving the zone"
+            service.speed.iter().map(Interval::meters).sum::<f32>(),
+            600.0
         );
-        assert_eq!(kept.last().unwrap().t1, 380);
-        assert_eq!(counts.layover, 2);
-        assert_eq!(counts.layover_s, 300.0 + 520.0);
+        assert_eq!(service.coverage, service.speed);
+        assert_eq!(service.terminal_departure(100.0).unwrap().time, 200.0);
+        assert_eq!(service.crossing(700.0).unwrap().time, 250.0);
+        assert_eq!(counts.layover, 5);
+        assert_eq!(counts.layover_s, 350.0);
     }
 
     #[test]
@@ -503,11 +774,13 @@ mod tests {
             ..Trace::default()
         };
         let mut counts = IntervalCounts::default();
-        let kept = intervals(&trace, &rules(), &mut counts);
+        let service = service_trace(&trace, 0.0, 2000.0, &rules(), 300.0, &mut counts);
         assert_eq!(counts.long_gap, 1);
         assert_eq!(counts.too_fast, 1);
         assert!(
-            kept.iter()
+            service
+                .speed
+                .iter()
                 .all(|i| i.seconds() <= 180.0 && i.meters() / i.seconds() < 36.0)
         );
     }
@@ -529,21 +802,62 @@ mod tests {
             ..Trace::default()
         };
         let mut counts = IntervalCounts::default();
-        let kept = intervals(&trace, &rules(), &mut counts);
+        let service = service_trace(&trace, 0.0, 900.0, &rules(), 300.0, &mut counts);
         assert!(
-            kept.iter().any(|i| i.t0 == 20 && i.t1 == 80),
+            service.speed.iter().any(|i| i.t0 == 20.0 && i.t1 == 80.0),
             "signal time stays"
         );
         assert_eq!(counts.standstill, 45);
-        assert!(!kept.iter().any(|i| i.t0 == 500));
+        assert!(!service.speed.iter().any(|i| i.t0 == 500.0));
+        assert!(service.coverage.iter().any(|i| i.t0 == 500.0));
     }
 
     #[test]
-    fn crossing_time_interpolates_and_refuses_to_guess() {
-        let points = vec![point(0, 0.0), point(20, 100.0), point(400, 500.0)];
-        assert_eq!(crossing_time(&points, 50.0, 180.0), Some(10.0));
-        assert_eq!(crossing_time(&points, 0.0, 180.0), None, "already past it");
-        assert_eq!(crossing_time(&points, 300.0, 180.0), None, "gap too long");
-        assert_eq!(crossing_time(&points, 900.0, 180.0), None, "never reached");
+    fn a_crossing_needs_a_supported_pair_even_when_clipping_would_shorten_the_gap() {
+        let trace = Trace {
+            points: vec![
+                point(0, 0.0),
+                point(20, 100.0),
+                point(400, 500.0),
+                point(420, 600.0),
+                point(425, 800.0), // impossible speed
+                point(445, 900.0),
+            ],
+            ..Trace::default()
+        };
+        let mut counts = IntervalCounts::default();
+        let service = service_trace(&trace, 400.0, 900.0, &rules(), 300.0, &mut counts);
+        assert_eq!(service.crossing(50.0).unwrap().time, 10.0);
+        assert!(service.crossing(0.0).is_none(), "no approach evidence");
+        assert!(service.crossing(400.0).is_none(), "gap too long");
+        assert!(service.crossing(700.0).is_none(), "impossible speed");
+        assert!(service.crossing(950.0).is_none(), "never reached it");
+        assert_ne!(
+            service.crossing(550.0).unwrap().section,
+            service.crossing(850.0).unwrap().section
+        );
+        assert_eq!(
+            service.coverage.iter().map(Interval::meters).sum::<f32>(),
+            200.0
+        );
+        assert_eq!(counts.long_gap, 1);
+        assert_eq!(counts.too_fast, 1);
+    }
+
+    #[test]
+    fn sparse_supported_service_counts_for_coverage_without_estimated_speed() {
+        let trace = Trace {
+            points: vec![point(0, 100.0), point(240, 400.0), point(270, 700.0)],
+            ..Trace::default()
+        };
+        let mut counts = IntervalCounts::default();
+        let service = service_trace(&trace, 100.0, 700.0, &rules(), 300.0, &mut counts);
+        assert_eq!(service.speed.len(), 1);
+        assert_eq!(
+            service.coverage.iter().map(Interval::seconds).sum::<f32>(),
+            270.0
+        );
+        assert_eq!(service.crossing(250.0).unwrap().time, 120.0);
+        assert!(service.crossing(70.0).is_none(), "already past it");
     }
 }

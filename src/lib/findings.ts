@@ -2,7 +2,7 @@
 // from the same numbers as the charts beneath it, so they can't disagree.
 import type {Overview, RouteScore} from '../engine/types';
 import {hourRange, pct, plural, speedWithUnit, type Units} from './format';
-import {SOLID_EVENTS, coverageOf, headlineHours, isShown, scheduleSuppressed} from './stats';
+import {SOLID_EVENTS, coverageOf, headlineHours, isShown, scheduleDayCount, scheduleSuppressed} from './stats';
 
 export interface Finding {
   text: string;
@@ -16,11 +16,12 @@ export interface Finding {
  */
 export function slowestHour(overview: Overview) {
   const days = Math.max(1, overview.dates.length);
+  const scheduleDays = scheduleDayCount(coverageOf(overview));
   const measured = overview.hourly.filter(h => h.speed !== null);
   const pool = headlineHours(
     measured,
     h => h.service_hours_observed,
-    h => Math.max(h.trips_observed, h.vehicles) * days,
+    h => Math.max(h.trips_observed * scheduleDays, h.vehicles * days),
   );
   if (!pool.length) return null;
   return pool.reduce((a, b) => ((b.speed ?? 0) < (a.speed ?? 0) ? b : a));
@@ -61,7 +62,7 @@ export function findings(overview: Overview, routes: RouteScore[], units: Units)
   }
 
   // Trips observed is zero on a speeds-only day, so rank on measured speed there.
-  const comparable = routes.filter(r => r.speed_peak !== null && (coverage.mode === 'gps' || r.trips_observed >= overview.dates.length * 8));
+  const comparable = routes.filter(r => r.speed_peak !== null && (coverage.mode === 'gps' || r.trips_observed >= scheduleDayCount(coverage) * 8));
   if (comparable.length >= 3) {
     const slowest = comparable.reduce((a, b) => ((b.speed_peak ?? 0) < (a.speed_peak ?? 0) ? b : a));
     list.push({text: `Route ${slowest.label} is the slowest at peak, averaging ${s(slowest.speed_peak)}.`, route: slowest.id});

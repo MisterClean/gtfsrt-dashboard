@@ -20,7 +20,7 @@
   import {HOURS} from '../lib/scale';
   import {app, errorText} from '../lib/state.svelte';
   import {resource} from '../lib/resource.svelte';
-  import {DEFINITIONS, MIN_EVENTS, TOO_FEW, coverageNote, coverageOf, isShown, sampleState, sampleText, scheduleSuppressed} from '../lib/stats';
+  import {DEFINITIONS, MIN_EVENTS, TOO_FEW, coverageNote, coverageOf, isShown, sampleState, sampleText, scheduleDayCount, scheduleSuppressed} from '../lib/stats';
   import HourTimeline from '../map/HourTimeline.svelte';
   import SpeedMap from '../map/SpeedMap.svelte';
 
@@ -58,13 +58,15 @@
   const scaleMode = $derived(detail?.score.mode === 'Rail' || detail?.score.mode === 'Ferry' ? detail.score.mode : app.mode === 'All' ? 'Bus' : app.mode);
   const directions = $derived(detail?.directions ?? []);
   const direction = $derived<DirectionDetail | null>(directions[Math.min(app.directionIndex, directions.length - 1)] ?? null);
+  const directionScheduled = $derived(direction?.hourly.reduce((n, hour) => n + hour.trips_scheduled, 0) ?? 0);
+  const directionObserved = $derived(direction?.hourly.reduce((n, hour) => n + hour.trips_observed, 0) ?? 0);
   const name = $derived(score ? routeName(score.label, score.long_name) : '');
-  const days = $derived(Math.max(1, detail?.dates.length ?? 1));
   const coverage = $derived(coverageOf(app.overview));
+  const scheduleDays = $derived(Math.max(1, scheduleDayCount(coverage)));
   const onTimeShown = $derived(!!score && !scheduleSuppressed(coverage) && isShown(score.on_time.total));
   const caveat = $derived(coverageNote(coverage));
   const shownPct = (value: number | null, n: number) => (scheduleSuppressed(coverage) ? DASH : isShown(n) ? `${pct(value)}${sampleState(n) === 'low' ? '*' : ''}` : TOO_FEW);
-  const perDay = (total: number) => (total / days).toFixed(1);
+  const perScheduleDay = (total: number) => total / scheduleDays;
   const minutesBare = (seconds: number | null | undefined) => (seconds === null || seconds === undefined ? DASH : (seconds / 60).toFixed(1));
   const unit = $derived(speedUnit(app.units));
   const date = $derived(chosenDate && detail?.dates.includes(chosenDate) ? chosenDate : (detail?.dates[detail.dates.length - 1] ?? null));
@@ -131,9 +133,14 @@
 
   /** Tells directions apart even when an agency repeats a headsign. */
   function directionLabel(item: DirectionDetail, index: number) {
-    const repeated = directions.some((other, i) => i !== index && other.headsign === item.headsign);
-    if (!item.headsign) return `Direction ${item.dir === 2 ? index + 1 : item.dir}`;
-    return repeated ? `${item.headsign} (${index + 1})` : item.headsign;
+    const destination = (dir: DirectionDetail) => {
+      const terminal = dir.stops.at(-1)?.name;
+      return dir.headsign || (terminal ? `To ${terminal}` : '');
+    };
+    const label = destination(item);
+    if (!label) return `Direction ${item.dir === 2 ? index + 1 : item.dir}`;
+    const repeated = directions.some((other, i) => i !== index && destination(other) === label);
+    return repeated ? `${label} (${index + 1})` : label;
   }
 
   /** The part of a line between two distances, for marking it on the map. */
@@ -169,8 +176,8 @@
     {key: 'order', label: 'Stop', left: true, wrap: true, value: stop => stop.s, format: stop => stop.name, csv: stop => stop.name},
     {key: 'id', label: 'Stop ID', left: true, value: stop => stop.id},
     {key: 's', label: 'Along the route', value: stop => stop.s, format: stop => formatLength(stop.s, app.units), csv: stop => Math.round(stop.s)},
-    {key: 'passes', label: 'Passes a day', descending: true, value: stop => stop.passes / days, format: stop => (stop.passes / days).toFixed(1)},
-    {key: 'scheduled', label: 'Scheduled', descending: true, value: stop => stop.scheduled / days, format: stop => (stop.scheduled / days).toFixed(1)},
+    {key: 'passes', label: 'Passes a day', title: 'Average per day measured against the schedule', descending: true, value: stop => perScheduleDay(stop.passes), format: stop => perScheduleDay(stop.passes).toFixed(1)},
+    {key: 'scheduled', label: 'Scheduled', title: 'Average per day measured against the schedule', descending: true, value: stop => perScheduleDay(stop.scheduled), format: stop => perScheduleDay(stop.scheduled).toFixed(1)},
     {
       key: 'zone', label: 'Stop time', title: 'Average seconds within about 80 feet of the stop, including queuing and dwell',
       descending: true, value: stop => stop.zone_seconds, format: stop => (stop.zone_seconds === null ? DASH : `${Math.round(stop.zone_seconds)} s`),
@@ -186,11 +193,11 @@
     {key: 'hour', label: 'Hour', left: true, value: row => row.hour, format: row => hourRange(row.hour), csv: row => hourRange(row.hour)},
     {key: 'speed', label: `Speed, ${unit}`, descending: true, value: row => row.speed, format: row => speed(row.speed, app.units), csv: row => (row.speed === null ? '' : Number(speed(row.speed, app.units)))},
     {key: 'sched', label: `Scheduled, ${unit}`, descending: true, value: row => row.scheduled_speed, format: row => speed(row.scheduled_speed, app.units), csv: row => (row.scheduled_speed === null ? '' : Number(speed(row.scheduled_speed, app.units)))},
-    {key: 'ontime', label: 'On time', title: `Departures at timepoints in the on-time window. Withheld under ${MIN_EVENTS} departures; * marks fewer than 100.`, value: row => (isShown(row.on_time.total) ? ratioOf(row.on_time.on_time, row.on_time.total) : null), format: row => shownPct(ratioOf(row.on_time.on_time, row.on_time.total), row.on_time.total)},
-    {key: 'timed', label: 'Timed departures (n, all days)', title: 'Total across the selected days, behind the on-time shares', descending: true, value: row => row.on_time.total, format: row => int(row.on_time.total)},
+    {key: 'ontime', label: 'On time', title: `Passenger stop events at timepoints in the on-time window. Withheld under ${MIN_EVENTS} events; * marks fewer than 100.`, value: row => (isShown(row.on_time.total) ? ratioOf(row.on_time.on_time, row.on_time.total) : null), format: row => shownPct(ratioOf(row.on_time.on_time, row.on_time.total), row.on_time.total)},
+    {key: 'timed', label: 'Timed stop events (n, all days)', title: 'Total across the selected days, behind the on-time shares', descending: true, value: row => row.on_time.total, format: row => int(row.on_time.total)},
     {key: 'late', label: 'Late', descending: true, value: row => ratioOf(row.on_time.late, row.on_time.total), format: row => shownPct(ratioOf(row.on_time.late, row.on_time.total), row.on_time.total)},
-    {key: 'tripsSched', label: 'Trips scheduled a day', title: 'Average per selected day, like every other count on this page', descending: true, value: row => Number((row.trips_scheduled / days).toFixed(2)), format: row => perDay(row.trips_scheduled)},
-    {key: 'tripsObs', label: 'Trips observed a day', title: 'Average per selected day', descending: true, value: row => Number((row.trips_observed / days).toFixed(2)), format: row => perDay(row.trips_observed)},
+    {key: 'tripsSched', label: 'Trips scheduled a day', title: 'Average per day measured against the schedule', descending: true, value: row => Number(perScheduleDay(row.trips_scheduled).toFixed(2)), format: row => perScheduleDay(row.trips_scheduled).toFixed(1)},
+    {key: 'tripsObs', label: 'Trips observed a day', title: 'Average per day measured against the schedule', descending: true, value: row => Number(perScheduleDay(row.trips_observed).toFixed(2)), format: row => perScheduleDay(row.trips_observed).toFixed(1)},
     {key: 'headway', label: 'Headway, min', title: 'Average observed time between vehicles. Frequent service only.', value: row => (row.headways ? row.actual_headway_s : null), format: row => (row.headways ? minutesBare(row.actual_headway_s) : DASH)},
     {key: 'headwaySched', label: 'Scheduled headway, min', value: row => (row.headways ? row.scheduled_headway_s : null), format: row => (row.headways ? minutesBare(row.scheduled_headway_s) : DASH)},
     {key: 'bunched', label: 'Bunched', descending: true, value: row => row.headways?.bunched ?? null, format: row => (row.headways ? shownPct(row.headways.bunched, row.headways.count) : DASH)},
@@ -334,7 +341,7 @@
         </div>
       </div>
       <div class="stat">
-        <dt><Term topic="ontime" def={DEFINITIONS.ontime('1 min early', '5 min late')}>On-time departures</Term></dt>
+        <dt><Term topic="ontime" def={DEFINITIONS.ontime('1 min early', '5 min late')}>On-time performance</Term></dt>
         {#if onTimeShown}
           <dd>{pct(ratioOf(score.on_time.on_time, score.on_time.total))}{#if coverage.mode === 'partial'} <small>partial</small>{/if}</dd>
           <div class="sub">{pct(ratioOf(score.on_time.late, score.on_time.total))} late, {pct(ratioOf(score.on_time.early, score.on_time.total))} early · at timepoints · {sampleText(score.on_time.total)}</div>
@@ -345,8 +352,13 @@
       </div>
       <div class="stat">
         <dt><Term topic="service" def={DEFINITIONS.observed}>Trips observed</Term></dt>
-        <dd>{int(score.trips_observed / days)} <small>a day</small></dd>
-        <div class="sub">{scheduleSuppressed(coverage) ? 'no usable schedule match' : `${pct(ratioOf(score.trips_observed, score.trips_scheduled), 1)} of ${int(score.trips_scheduled / days)} scheduled`}</div>
+        {#if scheduleSuppressed(coverage)}
+          <dd>{DASH}</dd>
+          <div class="sub">No usable schedule match</div>
+        {:else}
+          <dd>{int(perScheduleDay(score.trips_observed))} <small>a day</small></dd>
+          <div class="sub">{pct(ratioOf(score.trips_observed, score.trips_scheduled), 1)} of {int(perScheduleDay(score.trips_scheduled))} scheduled</div>
+        {/if}
       </div>
       {#if score.headways}
         <div class="stat">
@@ -384,6 +396,9 @@
     {/if}
 
     {#if direction}
+      {#if directionScheduled > 0 && !scheduleSuppressed(coverage)}
+        <p class="note" data-direction-coverage>{int(directionObserved)} of {int(directionScheduled)} scheduled trips observed in this direction ({pct(directionObserved / directionScheduled)}).{#if directionObserved * 2 < directionScheduled} Reporting gaps or ambiguous trip matches can leave scheduled service unobserved.{/if}</p>
+      {/if}
       <section class="section">
         <div class="section-head">
           <div>
@@ -599,7 +614,7 @@
             />
           </figure>
           <figure>
-            <figcaption><h3>On-time departures at timepoints</h3></figcaption>
+            <figcaption><h3>On-time performance at timepoints</h3></figcaption>
             <LineChart
               bind:hover
               label="Share of departures on time and late by hour"
@@ -616,7 +631,7 @@
         <DataTable
           columns={hourColumns}
           rows={direction.hourly}
-          caption="This direction by service hour. Trip counts are per day; timed departures are totals across the selected days."
+          caption="This direction by service hour. Trip counts average the days measured against the schedule. Timed stop events are totals."
           defaultSort="hour"
           filename="route-{score.id}-direction-{direction.dir}-hours.csv"
         />
