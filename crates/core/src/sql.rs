@@ -184,17 +184,20 @@ pub fn schedule_query_with_headsigns(
             };
             let headsign = if stop_headsigns {
                 format!(
-                    ", {} AS stop_headsign",
-                    column(&names, "stop_headsign", "VARCHAR")
+                    ", {} AS stop_headsign, COALESCE({}, -1::FLOAT) AS shape_dist_traveled",
+                    column(&names, "stop_headsign", "VARCHAR"),
+                    column(&names, "shape_dist_traveled", "FLOAT")
                 )
             } else {
                 String::new()
             };
             Ok(format!(
-                "SELECT {trip} AS trip_id, {stop} AS stop_id, COALESCE({sequence}, 0) AS stop_sequence, {arrival} AS arrival_time, {departure} AS departure_time, {timepoint} AS timepoint{headsign} FROM read_parquet({alias})",
+                "SELECT {trip} AS trip_id, {stop} AS stop_id, COALESCE({sequence}, 0) AS stop_sequence, {arrival} AS arrival_time, {departure} AS departure_time, {timepoint} AS timepoint, COALESCE({pickup}, 0::UTINYINT) AS pickup_type, COALESCE({drop_off}, 0::UTINYINT) AS drop_off_type{headsign} FROM read_parquet({alias})",
                 trip = column(&names, "trip_id", "VARCHAR"),
                 stop = column(&names, "stop_id", "VARCHAR"),
                 sequence = column(&names, "stop_sequence", "INTEGER"),
+                pickup = column(&names, "pickup_type", "UTINYINT"),
+                drop_off = column(&names, "drop_off_type", "UTINYINT"),
                 arrival = column(&names, "arrival_time", "VARCHAR"),
                 departure = column(&names, "departure_time", "VARCHAR"),
             ))

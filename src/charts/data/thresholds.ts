@@ -4,7 +4,7 @@
 export const THRESHOLDS = {
   map_matching: {max_offset_m: 120, window_back_m: 60, window_forward_slack_m: 200},
   speed_rules: {
-    layover_trim_m: 152.4,
+    passenger_terminal_zone_max_m: 25,
     standstill_move_m: 30.48,
     standstill_s: 600,
     max_gap_s: 180,

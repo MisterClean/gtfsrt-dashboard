@@ -53,12 +53,12 @@ export const METHOD_LABEL: Record<DayMethod, string> = {
 export const METHOD_NOTE: Record<DayMethod, string> = {
   schedule: 'Positions were compared with the schedule in force on the day.',
   schedule_later: 'Positions were compared with a schedule the archive captured after the day, the earliest one that covers it.',
-  schedule_inferred: 'Bus Tracker observations were matched by route, service date, scheduled departure and pattern or destination.',
+  schedule_inferred: 'Bus Tracker observations were matched by route, service date, scheduled start and pattern or destination. Some tracker starts precede the first pickup on the published shape.',
   schedule_inferred_later: 'Bus Tracker observations were matched by route, service date, scheduled departure and pattern or destination using a covering schedule captured after the day.',
   gps_no_schedule: 'The archive has no schedule covering the day, so only speeds are measured.',
   gps_schedule_unreadable: 'A schedule covers the day but could not be read, so only speeds are measured.',
-  gps_no_trip_ids: 'Train Tracker run numbers do not identify scheduled trips. Speeds use reported positions.',
-  gps_low_inferred_match: 'Fewer than a tenth of Bus Tracker observations could be matched confidently to the archived schedule. Speeds use reported positions.',
+  gps_no_trip_ids: 'Train Tracker run numbers do not identify scheduled trips. Route-labelled GPS speeds can include movements outside passenger service.',
+  gps_low_inferred_match: 'Fewer than a tenth of Bus Tracker observations could be matched confidently to the archived schedule. Route-labelled GPS speeds can include movements outside passenger service.',
   gps_low_match: 'Fewer than a tenth of realtime trip IDs are in the schedule, so it was not used and only speeds are measured.',
 };
 

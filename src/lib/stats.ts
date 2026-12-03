@@ -3,6 +3,7 @@
 // helpers rather than their own cut-offs. docs/metrics.md ("Sample sizes and partial
 // days") documents the same values.
 import type {DayRow, Overview} from '../engine/types';
+import {usesSchedule} from '../engine/method.ts';
 
 /** Fewer events than this and a share is withheld ("too few trips"). Sampling error exceeds 10 points at 50%. */
 export const MIN_EVENTS = 20;
@@ -57,11 +58,11 @@ export function sampleText(n: number): string {
 // ---- Definitions, printed beside the numbers they describe -----------------
 
 export const DEFINITIONS = {
-  ontime: (early: string, late: string) => `Share of departures at timepoints from ${early} to ${late}. Times are interpolated from GPS positions. Where a trip marks no timepoints, every stop counts, and the agency's own figure may differ.`,
+  ontime: (early: string, late: string) => `Share of passenger stop events from ${early} to ${late} at timepoints. GPS estimates departure for pickups and arrival for drop-off-only calls and the final stop. If the trip has no marked passenger timepoints, all passenger stops count.`,
   ontimeStops: 'Share of all stop passes inside the on-time window, not only timepoints, so it can disagree with route and network figures.',
-  speed: 'Distance travelled divided by time in service, with stops and signals included and terminal layovers excluded.',
+  speed: 'Distance travelled divided by measured time, including stops and signals. For matched trips this covers the first pickup through the final drop-off.',
   scheduledSpeed: 'Speed implied by the timetable. Scheduled dwell is not counted, which flatters the schedule on long-hold routes.',
-  observed: 'Trips seen in the realtime feed divided by trips scheduled. A missing trip may be a cancellation, a feed gap or a trip ID that does not match.',
+  observed: 'Scheduled trips with at least half their passenger distance observed, divided by all scheduled passenger trips. A missing trip may be a cancellation, a feed gap or a trip ID that does not match.',
   headways: 'Frequent service only: stops and times the schedule serves every 15 minutes or better.',
   bunched: 'Vehicles arriving within a quarter of the scheduled headway of the one before. Frequent service only.',
   excessWait: 'Average wait implied by actual headways minus the wait the schedule promises, for a rider arriving at random. Frequent service only. Missing trips lengthen it.',
@@ -74,26 +75,30 @@ export type ScheduleMode = 'full' | 'partial' | 'suppressed' | 'gps';
 
 export interface Coverage {
   mode: ScheduleMode;
-  /** Lowest share of realtime position reports matching a scheduled trip on any day, when the app reported one. */
+  /** Lowest reported share of position reports with trip matches on days using the schedule. */
   matchRate: number | null;
   /** Days with speeds only because no schedule could be joined. */
   gpsDays: number;
   days: number;
 }
 
-/** A day with no scheduled trips and no on-time events is a GPS-only day. */
-export const isGpsDay = (day: Pick<DayRow, 'trips_scheduled' | 'on_time'>) => day.trips_scheduled === 0 && day.on_time.total === 0;
+type DayCoverage = Pick<DayRow, 'trips_scheduled' | 'on_time' | 'trip_match' | 'method'>;
+
+/** Older cached days can lack the recorded method. */
+export const isGpsDay = (day: Pick<DayCoverage, 'trips_scheduled' | 'on_time' | 'method'>) =>
+  day.method ? !usesSchedule(day.method) : day.trips_scheduled === 0 && day.on_time.total === 0;
 
 /**
  * How far the selected days can support on-time, trip and headway figures.
  * gps: no day joined a schedule. suppressed: match rate below MIN_MATCH_TO_SHOW.
  * partial: some days GPS-only, or match rate below FULL_MATCH. full: no caveat.
  */
-export function coverageOf(overview: {days: readonly Pick<DayRow, 'trips_scheduled' | 'on_time' | 'trip_match'>[]} | null | undefined): Coverage {
+export function coverageOf(overview: {days: readonly DayCoverage[]} | null | undefined): Coverage {
   const days = overview?.days ?? [];
   if (!days.length) return {mode: 'full', matchRate: null, gpsDays: 0, days: 0};
-  const gpsDays = days.filter(isGpsDay).length;
-  const rates = days.map(day => day.trip_match).filter((r): r is number => typeof r === 'number');
+  const scheduleDays = days.filter(day => !isGpsDay(day));
+  const gpsDays = days.length - scheduleDays.length;
+  const rates = scheduleDays.map(day => day.trip_match).filter((r): r is number => typeof r === 'number');
   const matchRate = rates.length ? Math.min(...rates) : null;
   let mode: ScheduleMode = 'full';
   if (gpsDays === days.length) mode = 'gps';
@@ -105,16 +110,18 @@ export function coverageOf(overview: {days: readonly Pick<DayRow, 'trips_schedul
 /** True when on-time, trip-share and headway figures must not be shown as numbers. */
 export const scheduleSuppressed = (c: Coverage) => c.mode === 'gps' || c.mode === 'suppressed';
 
+export const scheduleDayCount = (c: Coverage) => c.days - c.gpsDays;
+
 export function coverageNote(c: Coverage): string | null {
   const rate = c.matchRate === null ? '' : `${Math.round(c.matchRate * 100)}%`;
   switch (c.mode) {
     case 'gps':
-      return 'GPS speeds are available for these days. The observations could not be matched to scheduled trips.';
+      return 'These days show route-labelled GPS speeds. Without a scheduled trip match, speeds can include travel to or from passenger service.';
     case 'suppressed':
       return `Only ${rate} of realtime observations match scheduled trips, below the ${Math.round(MIN_MATCH_TO_SHOW * 100)}% needed. On-time, trip and headway figures are withheld because a subset this small is not representative. Speeds are unaffected.`;
     case 'partial':
       return c.gpsDays > 0
-        ? `${c.gpsDays} of ${c.days} days use GPS-only measurement. On-time and trip figures cover the days with schedule matches.`
+        ? `${c.gpsDays} of ${c.days} days use GPS-only speeds, which can include travel to or from passenger service. On-time, trip and passenger service-hour figures cover the days with schedule matches.`
         : `Partial: only ${rate} of realtime observations match scheduled trips, so on-time and trip figures describe the matched trips only.`;
     default:
       return null;

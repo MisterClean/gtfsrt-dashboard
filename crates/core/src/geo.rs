@@ -130,8 +130,8 @@ fn is_spike(
 
 /// How far past the earliest fitting point still counts as the same pass of the line.
 const SAME_PASS_SPAN_M: f32 = 150.0;
-/// The look ahead only applies this close to the end of the line. Elsewhere a bus parked
-/// near the start could fit further along and read as having left.
+/// The look ahead only applies this close to a known terminal. Elsewhere a bus
+/// parked near the start could fit further along and read as having left.
 const SPAN_NEAR_END_M: f32 = 300.0;
 /// How much better a fit further along the line must be, in meters of fit per meter
 /// along. Legs drawn exactly on top of each other differ only by rounding, and that
@@ -234,6 +234,17 @@ impl Polyline {
         s_hi: f32,
         slack: f32,
     ) -> Option<Projection> {
+        self.earliest_pass_in_window_with_terminal(point, s_lo, s_hi, slack, Some(self.length()))
+    }
+
+    pub(crate) fn earliest_pass_in_window_with_terminal(
+        &self,
+        point: [f32; 2],
+        s_lo: f32,
+        s_hi: f32,
+        slack: f32,
+        terminal: Option<f32>,
+    ) -> Option<Projection> {
         let fit = |segment: usize| {
             let candidate = self.project_on_segment(point, segment);
             let s = candidate.s.clamp(s_lo.max(0.0), s_hi.min(self.length()));
@@ -264,13 +275,15 @@ impl Polyline {
             }
         }
         let earliest = chosen?;
-        if earliest.s < self.length() - SPAN_NEAR_END_M {
+        let Some(terminal) = terminal
+            .filter(|&terminal| earliest.s >= terminal - SPAN_NEAR_END_M && earliest.s < terminal)
+        else {
             return Some(earliest);
-        }
-        // The hook at the end of a line can double back within a few meters. Without
-        // this, progress stops short of the last stop and a later fix records the arrival.
-        let ahead =
-            self.nearest_in_window(point, earliest.s, (earliest.s + SAME_PASS_SPAN_M).min(s_hi));
+        };
+        // A terminal hook can be close to the leg the vehicle just travelled. Give
+        // the nearer pass a chance here, without jumping forward into a pull-in.
+        let end = (earliest.s + SAME_PASS_SPAN_M).min(s_hi).min(terminal);
+        let ahead = self.nearest_in_window(point, earliest.s, end);
         Some(match ahead {
             Some(better) if fits_better_further_on(better, earliest) => better,
             _ => earliest,

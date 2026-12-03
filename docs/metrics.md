@@ -53,9 +53,9 @@ For each service date, the app chooses the most recently retrieved version whose
 
 ### CTA Bus Tracker and Train Tracker
 
-Chicago Transit Alerts publishes daily position files in Chicago local time. CTA bus observations report a service date, exact scheduled start and a tracker pattern number. The app matches an observation to a unique active bus trip on the same date and route with the same first scheduled departure and pattern. For an unfamiliar pattern number, a unique match on the reported destination and the schedule's first or last stop headsign can corroborate that departure. Ambiguous matches are excluded. Data & methods identifies the inference and whether the archived timetable was captured later.
+Chicago Transit Alerts publishes daily position files in Chicago local time. CTA bus observations report a service date, exact scheduled start and a tracker pattern number. The app matches an observation to a unique active bus trip on the same date and route with the same first scheduled departure and pattern. For an unfamiliar pattern number, a unique match on the reported destination and the schedule's first or last stop headsign can corroborate that departure. Some CTA bus shapes start well before the first pickup. When the usual match fails, the app can identify a unique trip with the same route, active service date, tracker pattern and destination. The first pickup must be at least 90 m into the published shape. Its projected and published distances and the pace of the first scheduled stops must support the earlier tracker start (at most three minutes). A competing timetable departure, descriptor or vehicle can veto the match. Observed arrival times play no part in choosing the trip, so genuine early and late service remains measurable. Data & methods identifies the inference and whether the archived timetable was captured later.
 
-CTA rail reports GPS speeds by route. It uses the Train Tracker prediction timestamp when it is available, with poll time as the fallback. Station-estimated coordinates break a train trajectory, and neither adjacent interval contributes to speeds. Route names and types come from CTA GTFS when a covering schedule exists. Known intervals of missing or reduced polling are shown in coverage notes.
+CTA rail reports GPS speeds by route. Without a scheduled trip match, speeds can include movements outside passenger service. It uses the Train Tracker prediction timestamp when it is available, with poll time as the fallback. Station-estimated coordinates break a train trajectory, and neither adjacent interval contributes to speeds. Route names and types come from CTA GTFS when a covering schedule exists. Known intervals of missing or reduced polling are shown in coverage notes.
 
 ### Patterns
 
@@ -68,7 +68,7 @@ Each position report is projected onto the pattern's line.
 | Step | Rule |
 | --- | --- |
 | First report | Any point on the line within 120 m. When the line passes there more than once, each pass is followed through the whole run. The one with the fewest off-route reports wins, then the most progress, and only a real tie goes to where the schedule expects the vehicle. Choosing by the schedule alone would send a late vehicle to the wrong pass and lose exactly the worst trips. |
-| Later reports | The best fit between 60 m behind the last position and `80 mph × elapsed + 200 m` ahead (150 mph on rail and ferry routes). The earliest pass within 25 m of the best fit wins, so GPS noise can't jump a vehicle to a return leg. Within 300 m of the end of the line, the best fit in the next 150 m is then used, so a terminal hook is reached rather than stopped short of. |
+| Later reports | The best fit between 60 m behind the last position and `80 mph × elapsed + 200 m` ahead (150 mph on rail and ferry routes). The earliest pass within 25 m of the best fit wins, so GPS noise can't jump a vehicle to a return leg. Past the passenger midpoint and within 300 m of the final drop-off, the matcher checks up to 150 m ahead, capped at that stop. This follows a tight terminal turn even when the shape continues to the garage. |
 | Off route | A report more than 120 m from the line is skipped and counted. |
 | Forward only | Progress never decreases. A report landing behind the furthest point is held there, and one landing more than 30 m behind is counted. |
 
@@ -94,7 +94,7 @@ An interval must pass these rules to count.
 
 | Tag | Rule | Threshold | Why |
 | --- | --- | --- | --- |
-| `[T1]` | Layover trim | Measured from the first report more than 500 ft (152.4 m) past the trace's start, keeping the interval that crosses out of that zone, up to the first report within 500 ft of its furthest point | Vehicles waiting at the ends of a line on purpose aren't running slowly |
+| `[T1]` | Passenger-service limits | Interpolate departure at the inner edge of the first pickup zone and arrival at the inner edge of the last drop-off zone, up to 25 m from each stop. Clip a crossing interval at that point | Excludes depot trips, terminal staging and movements beyond the last stop |
 | `[T2]` | Standstill | A run of intervals each moving at most 100 ft (30.48 m), totalling at least 10 minutes, is removed | Breakdowns, holds and parked vehicles. Ordinary stop and signal time stays |
 | `[T3]` | Reporting gap | Intervals over 180 s are removed | Speed across a long silence is a guess |
 | `[T4]` | Backward moves | Progress is held at the furthest point rather than the interval being removed | GPS jitter would create false reverses and false bursts of speed |
@@ -102,7 +102,7 @@ An interval must pass these rules to count.
 | `[T6]` | Speed backstop | Over 80 mph (35.8 m/s) is removed, or 150 mph (67 m/s) for rail and ferry | A last check against bad data |
 | `[T7]` | Short patterns | Not applied | The scorecard dropped short connector and rare patterns. A planner reviewing one route needs to see them |
 
-Each removed interval counts under the first rule that caught it. The counts are in the funnel on the Data & methods page.
+The complete ordered shape is available for map matching. Streets, stop spacing and route profiles use only the passenger portion. On-request pickup and drop-off count as passenger service. A stop with both prohibited supplies no stop event or headway. The timetable clock does not cut off actual early departures or late arrivals. For partial traces, only the supported interior contributes. Each removed interval counts under the first rule that caught it. The Data & methods funnel also reports exterior seconds removed from intervals that cross a terminal.
 
 **Known limits:** Speed reflects where and when service runs. A route's all-day figure mixes its patterns and hours, so use period speeds to compare times of day. A segment at a terminal can reflect a vehicle turning around. It isn't a door-to-door trip time, which would also need walking and waiting.
 
@@ -156,7 +156,7 @@ One rule, in `src/lib/stats.ts`, decides whether a figure is shown. Every on-tim
 - **Headline hours.** "Slowest hour" and "worst on-time hour" are chosen only among hours with enough events and with at least half the service (vehicle hours observed) of the median operating hour. A single overnight run on a thin schedule is not named the slowest or least reliable hour.
 - **Intervals.** Peak speed and peak change use day resampling (see above). `wilson()` in `stats.ts` gives a Wilson score interval for proportions when a view needs one; the views do not show it yet.
 - **Trip-ID match.** The app reports the share of realtime trip IDs that match the schedule when it is under 80%. At 25% or more the on-time, trips-observed and headway figures stay but are labelled "partial" with the match rate: they describe the matched trips only. Under 25% they are withheld, because a subset that small is not representative of the service. Speeds are never withheld. Sound Transit at 39% is "partial". The 25% line is a judgement, not a measured error bound; revisit it with validation data.
-- **Days with no schedule.** If every selected day is GPS-only, the pages show speeds only, with one notice, and leave out on-time, trips, headways and run times rather than showing zeros. If only some days lack a schedule, the shares cover the other days and the notice says so.
+- **Days with no schedule.** If every selected day is GPS-only, the pages show speeds only, with one notice, and leave out on-time, trips, headways and run times rather than showing zeros. In a mixed selection, passenger-service trips, service hours and stop-pass counts per day use the days analysed with a timetable. Speed and fleet counts still include GPS-only days.
 - **Units.** Counts per route, stop and hour are per selected day unless the heading says "all days" or "(n)". Speeds, minutes and distances carry their unit in the column heading, and cells show bare numbers.
 
 ### Share of time stopped
@@ -175,7 +175,7 @@ The **main pattern** is the one with the most complete observed trips in the sel
 
 ### Stop passes
 
-- **Departure:** The time progress crosses a point just past the stop. For the last stop, an arrival: the time it crosses a point just before.
+- **Departure:** The time progress crosses a point just past the stop. Drop-off-only calls and the final passenger stop use the arrival as the vehicle enters the zone.
 - **Interpolation:** Linear between the reports either side.
 - **Not recorded when:** The trip started past the stop, never reached it, or the bracketing reports are over 300 s apart.
 - **The offset:** The crossing point is the stop-zone radius past the stop, up to 25 m. At normal speeds this adds about three seconds, well under any on-time threshold.
@@ -184,7 +184,7 @@ The **main pattern** is the one with the most complete observed trips in the sel
 
 - **Formula:** `on-time passes ÷ all timed passes`, where each pass's deviation is `observed − scheduled`.
 - **Default window:** At least 1 minute early and less than 5 minutes late. Exactly one minute early is on time and exactly five minutes late is late. The calculation accepts any edges from the deviation bins: −5, −3, −1, 0, 1, 2, 3, 5, 10, 15 and 20 minutes.
-- **Where measured:** At stops the schedule marks `timepoint = 1`. When a trip marks none, at all its stops.
+- **Where measured:** At stops the schedule marks `timepoint = 1`. When a trip marks no passenger timepoints, at all its passenger stops.
 - **Weighting:** Each trip counts once at each timepoint. Repeated polling doesn't change the weighting, unlike snapshot-based methods.
 - **Data needed:** Trip IDs that match the schedule version in force, and a schedule that reflects what was operated.
 - **Labelling:** The window, "at timepoints" and n appear beside every on-time figure. Stop-level on-time counts every pass, not only timepoints, so the Stops and route stop tables are headed "all passes" and can differ from the route figure.
@@ -201,7 +201,7 @@ The **main pattern** is the one with the most complete observed trips in the sel
 
 ## Frequent-service reliability
 
-These measures apply only where the schedule runs every 15 minutes or better at a stop, on one route and direction. At lower frequencies riders time their arrival, so schedule adherence is the meaningful measure instead. Results with fewer than 10 headways aren't shown.
+These measures use pickup departures only, where the schedule runs every 15 minutes or better at a stop, on one route and direction. At lower frequencies riders time their arrival, so schedule adherence is the meaningful measure instead. Results with fewer than 10 headways aren't shown.
 
 An **observed headway** is the time between consecutive vehicles passing a stop, assigned to the hour of the second vehicle. It is compared with the **scheduled headway at that point**: the gap between that trip's scheduled time and the previous one in the full schedule for the day. Comparing with the two observed trips' own spacing would hide a missing trip, which is exactly the wait riders notice.
 
@@ -229,7 +229,7 @@ A trip that passes a stop twice doesn't set its own scheduled headway.
 ## Run times
 
 - **Observed run time:** Time from the first stop passed to the last, on complete trips.
-- **Complete:** Observed moving over at least 90% of the pattern's length, with at least two stop passes.
+- **Complete:** Reliable intervals cover at least 90% of the distance between passenger terminal zone edges, with two or more passenger stop passes in a continuous supported section.
 - **Scheduled run time:** The scheduled time between those same stops.
 - **Reported:** The 10th, 50th and 90th percentiles of observed run time and the median scheduled time, on the main pattern in each direction, grouped by the hour the trip was scheduled to start.
 - **Known limit:** Percentiles are exact over the selected trips, but a small selection gives few trips per hour. Each hour's result carries its trip count.
@@ -261,7 +261,7 @@ Passes per day, average stop-zone time, daily stop-zone hours, mean deviation an
 
 ### Trips observed
 
-- **Definition:** Runs that moved over at least half of the pattern's length, by the hour they were scheduled to start.
+- **Definition:** Scheduled passenger trips with reliable intervals covering at least half the distance between their terminal zone edges, assigned to the hour of the scheduled first pickup.
 - **Compared with:** Trips active that date under `calendar` and `calendar_dates`.
 - **Known limits:** A share below 100% may mean cancellations, missing trip IDs or feed gaps. A trip counts once, even when a vehicle change splits it into two runs.
 
@@ -273,12 +273,12 @@ Passes per day, average stop-zone time, daily stop-zone hours, mean deviation an
 
 ### Service hours
 
-- **Scheduled:** First scheduled departure to last scheduled arrival, split across hours.
-- **Observed:** A run's first report to its last, split across hours. This can include some terminal layover, so it runs higher than the time used for speed.
+- **Scheduled:** Scheduled departure at the first pickup to scheduled arrival at the final drop-off, split across hours.
+- **Observed:** Sum of supported intervals between departure at the first pickup and arrival at the final drop-off, split across clock hours. Interior dwell counts. A gap over five minutes or a jump that fails geometry or speed checks contributes no time. A partial run contributes only the portion the feed supports.
 
 ### Occupancy
 
-Counts of position reports at each GTFS-RT `occupancy_status` value, per route and hour, where the feed reports them. Reports are not trips or riders, and what each status means varies by agency.
+Counts of matched position reports within supported passenger-service intervals at each GTFS-RT `occupancy_status` value, per route and hour, where the feed reports them. Reports are not trips or riders, and what each status means varies by agency.
 
 ## Data quality
 
@@ -300,7 +300,7 @@ A feed that reports differential updates gets a warning, because the archive doe
 
 These came out of independent validation against raw data, and each is small enough on the agencies tested to leave as it is. See [validation](validation.md) for the measurements.
 
-- **Terminal repositioning can read as a departure.** The first-stop departure is the first time a vehicle crosses the stop, so a bus creeping forward during layover can read as leaving early. Treat single first-stop events with care.
+- **A position cannot confirm boarding.** A crossing of the passenger-facing edge of the stop zone is a proxy for a departure or arrival. A vehicle repositioning beyond that edge can still produce an apparent stop event.
 - **A vehicle reporting its trip long before starting can lock on mid-line.** Only the first fix on the line seeds the match, so its first position decides which pass it starts from.
 - **One trip ID run by two vehicles counts twice in on-time performance.** This is rare: 26 events on 3 trips in a day of King County Metro service.
 - **Buses that leave the shape stay noisy.** Where vehicles regularly run a different path from the published shape, stop events and some hourly speeds on that route are unreliable. Madison's Route S is the clearest case found.

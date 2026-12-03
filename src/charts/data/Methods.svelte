@@ -27,7 +27,7 @@
   });
 
   const rules = [
-    {tag: 'T1', name: 'Terminal layover', rule: 'Measured from the first report more than 500 ft (152 m) past where the trip was first seen, up to the first report within 500 ft of the furthest point it reached.', why: 'Vehicles waiting on purpose at the ends of a line are not running slowly.'},
+    {tag: 'T1', name: 'Passenger-service limits', rule: 'On matched trips, measure from departure at the first pickup to arrival at the final drop-off. Interpolate where a reliable pair of reports crosses either boundary.', why: 'A bus may report its trip while travelling to its first stop, waiting at a terminal, or returning to the garage.'},
     {tag: 'T2', name: 'Standstill', rule: 'A run of intervals each moving 100 ft (30 m) or less, lasting 10 minutes or more in total, is removed.', why: 'Breakdowns, holds and parked vehicles still logged in. Ordinary stop and signal time stays.'},
     {tag: 'T3', name: 'Reporting gap', rule: 'Intervals longer than 180 seconds are removed.', why: 'Speed across a long silence would be a guess.'},
     {tag: 'T4', name: 'Backward moves', rule: 'Progress along the line never decreases. A report that lands behind the furthest point reached is held there.', why: 'GPS jitter would otherwise create false reverse moves and false bursts of speed.'},
@@ -45,7 +45,7 @@
     <li><strong>A missing trip is not proof of cancellation.</strong> It may be a reporting gap. This app reports trips observed, never trips cancelled.</li>
     <li><strong>Stop times are inferred from GPS.</strong> The archive has no door-open events or confirmed arrivals, so times are interpolated between position reports along the route line.</li>
     <li><strong>Polling limits the detail.</strong> Most feeds report every 20 to 60 seconds. One pass of one stop is an estimate, and only averages over many passes should be read closely.</li>
-    <li><strong>Schedules come from the archive.</strong> Results use the version in force on each day, and a trip counts only if its realtime ID matches that schedule.</li>
+    <li><strong>Schedules come from the archive.</strong> Results use the version in force on each day, and count passenger trips that can be matched to it. CTA bus trips can also be identified from the tracker pattern and scheduled start.</li>
   </ul>
 </div>
 
@@ -53,7 +53,7 @@
   <details id="method-speed" open>
     <summary>Operating speed</summary>
     <div class="body">
-      <p>Distance along the route line divided by elapsed time between position reports, added up across intervals: total distance over total time, not an average of speeds. It includes time at stops, at signals and in traffic, which is the time a rider spends on board. It excludes terminal layovers. It leaves out walking and waiting, so it isn’t a door-to-door trip time.</p>
+      <p>Distance along the route line divided by elapsed time between position reports, added up across intervals: total distance over total time, not an average of speeds. It includes time at stops, at signals and in traffic, which is the time a rider spends on board. On matched trips it excludes movement and waiting outside the passenger stops. GPS-only speeds can include those movements. It leaves out walking and waiting, so it isn’t a door-to-door trip time.</p>
       <p>Scheduled speed is the same calculation using the distance between stops and the scheduled time from each departure to the next arrival.</p>
       <div class="table-wrap">
         <table class="data rules">
@@ -70,7 +70,7 @@
           </tbody>
         </table>
       </div>
-      <p>Tags match the thresholds in the CTA Bus Speed Scorecard, which these rules come from. A separate rule applies first: a run is one vehicle on one reported trip, with a new run after three hours of silence.</p>
+      <p>The interval checks are adapted from the CTA Bus Speed Scorecard. A separate rule applies first: a run is one vehicle on one reported trip, with a new run after three hours of silence.</p>
     </div>
   </details>
 
@@ -104,16 +104,16 @@
     <summary>Placing vehicles on the route</summary>
     <div class="body">
       <p>A trip ID leads to a route line and stop list in that day’s schedule. Each report is projected onto the line inside a window that moves with the vehicle: from 60 m behind its last position to as far ahead as the speed backstop allows, plus 200 m. This keeps a match on the correct pass of a loop or an out-and-back line. Reports more than 120 m from the line count as off route and are skipped.</p>
-      <p>When a line passes a position more than once, on a loop or an out-and-back, each pass is followed through the whole run and the one that explains the most reports wins. Matching by the schedule alone would send a late vehicle to the wrong pass and lose exactly the worst trips. After that, the earliest pass within 25 m of the best fit is used. Within 300 m of the end of the line, the best fit in the next 150 m is used instead, so a terminal hook is reached rather than stopped short of.</p>
+      <p>When a line passes a position more than once, on a loop or an out-and-back, each pass is followed through the whole run and the one that explains the most reports wins. Matching by the schedule alone would send a late vehicle to the wrong pass and lose exactly the worst trips. After that, the earliest pass within 25 m of the best fit is used. In the second half of the passenger trip, within 300 m of its final drop-off, the matcher checks up to 150 m ahead, ending at that stop. This follows terminal turns even when the route shape continues to the garage.</p>
       <p>Some agencies draw their lines out to each stop's curb and back. A vehicle doesn't drive those detours, so they are removed before measuring distance: a turn of 75° or more between two segments of up to 30 m, where the road carries on in about the same direction beyond it.</p>
-      <p>Stops are placed along the line so that their order is preserved, choosing the combination that keeps stops closest to the line.</p>
+      <p>Stops are placed along the full line in timetable order, including repeat visits on loops. Passenger service starts as the vehicle leaves the first pickup zone and ends as it enters the final drop-off zone. The boundary is up to 25 m inside each terminal. Early departures and late arrivals use the observed crossing. Maps and distance charts start and end at the passenger stops.</p>
     </div>
   </details>
 
   <details id="method-passes">
     <summary>Stop passes</summary>
     <div class="body">
-      <p>A vehicle passes a stop when its progress crosses a point just beyond the stop, interpolated between the reports either side. If those reports are more than five minutes apart, or the trip started past the stop, no pass is recorded rather than guessing.</p>
+      <p>A departure is observed as a vehicle leaves a pickup stop’s zone. At a drop-off-only stop or the last passenger stop, the arrival is observed as it enters the zone. Times are interpolated between the reports on either side. If those reports are more than five minutes apart, or the trip started past the stop, no pass is recorded rather than guessing.</p>
       <p>Stop-zone time is the time between entering and leaving a zone 25 m either side of the stop, or half the distance to a neighboring stop where that is shorter. It approximates dwell plus queuing to reach the stop, and includes the few seconds a moving vehicle needs to cross the zone. The first and last stops of a trip are left out, because vehicles wait there by design, and so is any pass over ten minutes, which is a hold.</p>
     </div>
   </details>
@@ -121,8 +121,8 @@
   <details id="method-ontime">
     <summary>On-time performance</summary>
     <div class="body">
-      <p>The observed departure minus the scheduled departure at each timepoint, or the arrival at the last stop. The current window counts a departure as on time from {windowText}. Exactly {minutesText(app.earlyS)} early is on time, and exactly {minutesText(app.lateS)} late is late.</p>
-      <p>When an agency’s schedule marks timepoints, only those count, because other stop times are usually interpolated. When a trip marks none, all its stops count. Each trip counts at each timepoint once, so repeated polling doesn’t change the weighting.</p>
+      <p>The observed departure minus the scheduled departure at pickup timepoints, or the observed arrival minus the scheduled arrival at drop-off-only timepoints and the last passenger stop. The current window counts a departure as on time from {windowText}. Exactly {minutesText(app.earlyS)} early is on time, and exactly {minutesText(app.lateS)} late is late.</p>
+      <p>When an agency’s schedule marks timepoints, only those count, because other stop times are usually interpolated. When a trip marks no passenger timepoints, all its passenger stops count. Each trip counts at each timepoint once, so repeated polling doesn’t change the weighting.</p>
     </div>
   </details>
 
@@ -145,7 +145,7 @@
   <details id="method-runtime">
     <summary>Run times</summary>
     <div class="body">
-      <p>Time from the first stop passed to the last, on trips observed moving over at least 90% of their line. The 10th, 50th and 90th percentiles come from the route’s main pattern in each direction, grouped by the hour the trip was scheduled to start, beside the median scheduled time between the same stops.</p>
+      <p>Time between the first and last passenger stop passes on a continuous trace. Reliable intervals must cover at least 90% of the passenger distance. The 10th, 50th and 90th percentiles come from the route’s main pattern in each direction, grouped by the hour the trip was scheduled to start, beside the median scheduled time between the same stops.</p>
     </div>
   </details>
 
@@ -175,8 +175,8 @@
   <details id="method-service">
     <summary>Service levels and vehicles</summary>
     <div class="body">
-      <p>A trip counts as observed when it moved over at least half of its line, by the hour it was scheduled to start. Scheduled trips come from the calendar and calendar exceptions for that date. Trips defined only through <code>frequencies.txt</code> aren’t expanded, so they count once and their schedule comparisons aren’t meaningful.</p>
-      <p>Vehicles in service counts distinct vehicle IDs with a measured interval in the hour. The network count removes vehicles shared between routes, except under a mode filter, where interlined vehicles can count twice. Observed service hours run from a trip’s first report to its last, and can include some layover.</p>
+      <p>A trip counts as observed when reliable position reports cover at least half its passenger distance. It is counted in the hour of its scheduled first pickup. Scheduled trips come from the calendar and calendar exceptions for that date. Trips defined only through <code>frequencies.txt</code> aren’t expanded, so they count once and their schedule comparisons aren’t meaningful.</p>
+      <p>Vehicles in service counts distinct vehicle IDs with a measured interval in the hour. The network count removes vehicles shared between routes, except under a mode filter, where interlined vehicles can count twice. Observed passenger-service hours sum supported intervals between the first pickup and final drop-off. They include stops and traffic within the run. A gap longer than five minutes contributes no hours. If an endpoint is missing, only the observed portion counts.</p>
     </div>
   </details>
 </div>

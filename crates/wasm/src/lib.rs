@@ -15,7 +15,9 @@ use transit_core::gps::{GpsOptions, process_gps_day, process_gps_day_with_option
 use transit_core::library::Library;
 use transit_core::report::{self, Merged, Selection};
 use transit_core::rt::{RawFix, RtBuffer};
-use transit_core::schedule::{RouteMeta, Schedule, ScheduleBuilder, StopMeta, parse_gtfs_time};
+use transit_core::schedule::{
+    RouteMeta, Schedule, ScheduleBuilder, StopAccess, StopMeta, StopTimeOptions, parse_gtfs_time,
+};
 use transit_core::time::{Clock, ServiceDate};
 use transit_core::{plan, sql};
 use wasm_bindgen::prelude::*;
@@ -332,11 +334,19 @@ impl Engine {
         departure_offsets: &[i32],
         departure_bytes: &[u8],
         timepoint: &[i8],
+        pickup_type: &[u8],
+        drop_off_type: &[u8],
+        shape_dist_traveled: Option<Vec<f32>>,
     ) -> Result<(), JsError> {
         check_lengths(
             sequence.len(),
             &[
                 timepoint.len(),
+                pickup_type.len(),
+                drop_off_type.len(),
+                shape_dist_traveled
+                    .as_ref()
+                    .map_or(sequence.len(), Vec::len),
                 trip_offsets.len().saturating_sub(1),
                 stop_offsets.len().saturating_sub(1),
                 arrival_offsets.len().saturating_sub(1),
@@ -349,15 +359,19 @@ impl Engine {
         let arrival = TextColumn::new(arrival_offsets, arrival_bytes);
         let departure = TextColumn::new(departure_offsets, departure_bytes);
         for row in 0..sequence.len() {
-            builder.add_stop_time(
+            builder.add_stop_time_with_options(
                 trip.text(row),
                 stop.text(row),
                 sequence[row],
                 parse_gtfs_time(arrival.text(row)),
                 parse_gtfs_time(departure.text(row)),
-                match timepoint[row] {
-                    -1 => None,
-                    value => Some(value == 1),
+                StopTimeOptions {
+                    timepoint: match timepoint[row] {
+                        -1 => None,
+                        value => Some(value == 1),
+                    },
+                    access: StopAccess::from_gtfs(pickup_type[row], drop_off_type[row]),
+                    shape_dist_traveled: shape_dist_traveled.as_ref().map(|column| column[row]),
                 },
             );
         }

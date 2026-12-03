@@ -107,6 +107,7 @@ impl Cell {
 pub struct Merged {
     pub selection: Selection,
     pub dates: Vec<u32>,
+    schedule_days: usize,
     pub route_hours: Vec<RouteHour>,
     cells: Vec<Cell>,
     pub stop_periods: Vec<StopPeriod>,
@@ -134,12 +135,16 @@ impl Merged {
         let mut route_vehicles: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let mut network_vehicles = [0_u32; SERVICE_HOURS];
         let mut dates = Vec::new();
+        let mut schedule_days = 0;
 
         for date in &selection.dates {
             let Some(day) = library.days.get(date) else {
                 continue;
             };
             dates.push(*date);
+            if !day.digest.starts_with("gps|") {
+                schedule_days += 1;
+            }
             for row in &day.route_hours {
                 if route_included[row.route as usize] {
                     route_hours
@@ -193,6 +198,7 @@ impl Merged {
         Self {
             selection,
             dates,
+            schedule_days,
             route_hours,
             cells,
             stop_periods,
@@ -204,6 +210,10 @@ impl Merged {
 
     fn day_count(&self) -> f64 {
         self.dates.len().max(1) as f64
+    }
+
+    fn schedule_day_count(&self) -> f64 {
+        self.schedule_days.max(1) as f64
     }
 
     /// How many measurements a cell needs before its speed is shown.
@@ -430,6 +440,7 @@ pub struct Overview {
 
 pub fn overview(library: &Library, merged: &Merged) -> Overview {
     let days = merged.day_count();
+    let schedule_days = merged.schedule_day_count();
     let rows = &merged.route_hours;
     let totals = Totals::collect(rows.iter());
     let periods = merged.selection.periods;
@@ -455,10 +466,11 @@ pub fn overview(library: &Library, merged: &Merged) -> Overview {
             speed: hour_totals.speed(),
             scheduled_speed: hour_totals.scheduled_speed(),
             on_time: merged.split_deviation(&hour_totals.deviation),
-            trips_scheduled: (hour_totals.trips_scheduled as f64 / days) as f32,
-            trips_observed: (hour_totals.trips_observed as f64 / days) as f32,
-            service_hours_scheduled: (hour_totals.service_scheduled / 3600.0 / days) as f32,
-            service_hours_observed: (hour_totals.service_observed / 3600.0 / days) as f32,
+            trips_scheduled: (hour_totals.trips_scheduled as f64 / schedule_days) as f32,
+            trips_observed: (hour_totals.trips_observed as f64 / schedule_days) as f32,
+            service_hours_scheduled: (hour_totals.service_scheduled / 3600.0 / schedule_days)
+                as f32,
+            service_hours_observed: (hour_totals.service_observed / 3600.0 / schedule_days) as f32,
             vehicles: (f64::from(merged.network_vehicles[hour]) / days) as f32,
             stopped_share: ratio(hour_totals.stopped, hour_totals.seconds),
             headways: headway_stats(&hour_totals),
@@ -517,10 +529,10 @@ pub fn overview(library: &Library, merged: &Merged) -> Overview {
         mean_deviation_s: ratio(totals.deviation_sum, timed),
         deviation_bins: totals.deviation,
         deviation_edges: DEVIATION_EDGES,
-        trips_scheduled_per_day: (totals.trips_scheduled as f64 / days) as f32,
-        trips_observed_per_day: (totals.trips_observed as f64 / days) as f32,
-        service_hours_scheduled_per_day: (totals.service_scheduled / 3600.0 / days) as f32,
-        service_hours_observed_per_day: (totals.service_observed / 3600.0 / days) as f32,
+        trips_scheduled_per_day: (totals.trips_scheduled as f64 / schedule_days) as f32,
+        trips_observed_per_day: (totals.trips_observed as f64 / schedule_days) as f32,
+        service_hours_scheduled_per_day: (totals.service_scheduled / 3600.0 / schedule_days) as f32,
+        service_hours_observed_per_day: (totals.service_observed / 3600.0 / schedule_days) as f32,
         distance_km_per_day: (totals.meters / 1000.0 / days) as f32,
         peak_vehicles: merged
             .network_vehicles
@@ -611,6 +623,9 @@ impl RouteContext {
         }
         let mut patterns_by_route_dir: FxHashMap<(u32, u8), Vec<u32>> = FxHashMap::default();
         for (index, pattern) in library.patterns.iter().enumerate() {
+            if pattern.passenger_stops().is_none() {
+                continue;
+            }
             patterns_by_route_dir
                 .entry((pattern.route, pattern.dir))
                 .or_default()
@@ -891,12 +906,14 @@ fn slowest_stretch(
 
 fn nearest_stop_name(library: &Library, pattern: &Pattern, s: f32) -> String {
     pattern
-        .stop_s
-        .iter()
-        .zip(&pattern.stops)
-        .min_by(|a, b| (a.0 - s).abs().total_cmp(&(b.0 - s).abs()))
-        .map_or_else(String::new, |(_, stop)| {
-            library.stops[*stop as usize].name.clone()
+        .passenger_calls()
+        .min_by(|&a, &b| {
+            (pattern.stop_s[a] - s)
+                .abs()
+                .total_cmp(&(pattern.stop_s[b] - s).abs())
+        })
+        .map_or_else(String::new, |i| {
+            library.stops[pattern.stops[i] as usize].name.clone()
         })
 }
 
@@ -909,9 +926,9 @@ struct Spacing {
 
 fn stop_spacing(pattern: &Pattern) -> Option<Spacing> {
     let gaps: Vec<f32> = pattern
-        .stop_s
-        .windows(2)
-        .map(|pair| pair[1] - pair[0])
+        .passenger_calls()
+        .zip(pattern.passenger_calls().skip(1))
+        .map(|(a, b)| pattern.stop_s[b] - pattern.stop_s[a])
         .filter(|gap| *gap > 0.0)
         .collect();
     if gaps.is_empty() {
@@ -1024,7 +1041,8 @@ fn route_score(
         text_color: meta.text_color.clone(),
         trips_scheduled: totals.trips_scheduled,
         trips_observed: totals.trips_observed,
-        service_hours_per_day: (totals.service_observed / 3600.0 / days) as f32,
+        service_hours_per_day: (totals.service_observed / 3600.0 / merged.schedule_day_count())
+            as f32,
         speed: totals.speed(),
         speed_am,
         speed_mid,
@@ -1657,7 +1675,9 @@ fn direction_detail(
         .collect();
 
     let mut stops = Vec::with_capacity(pattern.stops.len());
-    for (index, stop) in pattern.stops.iter().enumerate() {
+    let mut calls = pattern.passenger_calls().peekable();
+    while let Some(index) = calls.next() {
+        let stop = &pattern.stops[index];
         let meta = &library.stops[*stop as usize];
         let rows: Vec<&StopPeriod> = merged
             .stop_periods
@@ -1690,10 +1710,9 @@ fn direction_detail(
             deviation: ratio(sum.deviation_sum, bins.iter().sum::<u64>() as f64),
             on_time: merged.split_deviation(&bins),
             headways: headway_stats(&totals),
-            gap_to_next_m: pattern
-                .stop_s
-                .get(index + 1)
-                .map(|next| next - pattern.stop_s[index]),
+            gap_to_next_m: calls
+                .peek()
+                .map(|&next| pattern.stop_s[next] - pattern.stop_s[index]),
         });
     }
 
@@ -1757,7 +1776,7 @@ fn direction_detail(
                     PatternSummary {
                         index: *index,
                         headsign: item.headsign.clone(),
-                        stops: item.stops.len(),
+                        stops: item.passenger_calls().count(),
                         length_m: item.length_m,
                         trips_observed: context.trips_by_pattern.get(index).map_or(0, Vec::len),
                         trips_scheduled: item.trip_count,
@@ -1800,6 +1819,10 @@ pub struct StringLineTrip {
     pub deviation_end_s: Option<i32>,
     /// Observed `(seconds from origin, meters along the main pattern)`.
     pub observed: Vec<(i32, f32)>,
+    /// Each continuous section of observed evidence has a distinct identifier.
+    pub observed_sections: Vec<u32>,
+    /// Whether the observed event is a departure that riders could board.
+    pub boarding: Vec<bool>,
     pub scheduled: Vec<(i32, f32)>,
 }
 
@@ -1829,14 +1852,13 @@ pub fn string_line(
     let day = library.days.get(&date)?;
     let events = library.events.get(&date)?;
     // A stop can sit on the main line more than once, on a loop or an out-and-back.
-    let mut positions: FxHashMap<u32, Vec<f32>> = FxHashMap::default();
-    for (stop, s) in main.stops.iter().zip(&main.stop_s) {
-        positions.entry(*stop).or_default().push(*s);
+    let mut positions: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+    for i in main.passenger_calls() {
+        positions.entry(main.stops[i]).or_default().push(i);
     }
 
-    /// `(seconds from origin, meters along the line)` points.
-    type Points = Vec<(i32, f32)>;
-    let mut by_trip: FxHashMap<u32, (Points, Points)> = FxHashMap::default();
+    let mut by_pattern: FxHashMap<u32, Vec<Option<f32>>> = FxHashMap::default();
+    let mut by_trip: FxHashMap<u32, StringLineTrip> = FxHashMap::default();
     for event in events {
         let Some(trip) = day.trips.get(event.trip as usize) else {
             continue;
@@ -1845,39 +1867,55 @@ pub fn string_line(
             continue;
         }
         let index = usize::from(event.stop_index);
-        let entry = by_trip.entry(event.trip).or_default();
+        let pattern = &library.patterns[trip.pattern as usize];
         let s = if trip.pattern == pattern_index {
             main.stop_s.get(index).copied()
         } else {
-            // Other patterns join through shared stops, taking the first place
-            // on the main line that doesn't move the trip backward.
-            let pattern = &library.patterns[trip.pattern as usize];
-            let previous = entry.0.last().map_or(f32::MIN, |point| point.1);
-            pattern
-                .stops
+            by_pattern
+                .entry(trip.pattern)
+                .or_insert_with(|| {
+                    let mut alignment = vec![None; pattern.stops.len()];
+                    // Consume each shared visit in scheduled order, including calls
+                    // without a realtime event. A later visit to a stop must never
+                    // inherit the position of an earlier visit that went unobserved.
+                    let mut next = 0;
+                    for i in pattern.passenger_calls() {
+                        if let Some(calls) = positions.get(&pattern.stops[i])
+                            && let Some(&matched) = calls.get(calls.partition_point(|&j| j < next))
+                        {
+                            alignment[i] = Some(main.stop_s[matched]);
+                            next = matched + 1;
+                        }
+                    }
+                    alignment
+                })
                 .get(index)
-                .and_then(|stop| positions.get(stop))
-                .and_then(|places| places.iter().copied().find(|s| *s >= previous))
+                .copied()
+                .flatten()
         };
         let Some(s) = s else {
             continue;
         };
-        entry.0.push((event.observed, s));
-        entry.1.push((event.scheduled, s));
+        let entry = by_trip.entry(event.trip).or_insert_with(|| StringLineTrip {
+            trip_id: trip.trip_id.clone(),
+            vehicle: trip.vehicle.clone(),
+            deviation_end_s: trip.end_deviation,
+            observed: Vec::new(),
+            observed_sections: Vec::new(),
+            boarding: Vec::new(),
+            scheduled: Vec::new(),
+        });
+        entry.observed.push((event.observed, s));
+        entry.observed_sections.push(event.section);
+        entry.boarding.push(
+            pattern.can_pick_up(index)
+                && pattern
+                    .passenger_stops()
+                    .is_some_and(|(_, last)| index < last),
+        );
+        entry.scheduled.push((event.scheduled, s));
     }
-    let mut trips: Vec<StringLineTrip> = by_trip
-        .into_iter()
-        .map(|(index, (observed, scheduled))| {
-            let trip = &day.trips[index as usize];
-            StringLineTrip {
-                trip_id: trip.trip_id.clone(),
-                vehicle: trip.vehicle.clone(),
-                deviation_end_s: trip.end_deviation,
-                observed,
-                scheduled,
-            }
-        })
-        .collect();
+    let mut trips: Vec<StringLineTrip> = by_trip.into_values().collect();
     trips.sort_by_key(|trip| trip.scheduled.first().map_or(0, |p| p.0));
     Some(StringLine {
         date: ServiceDate(date).to_string(),
@@ -1885,10 +1923,13 @@ pub fn string_line(
         dir,
         length_m: main.length_m,
         stops: main
-            .stops
-            .iter()
-            .zip(&main.stop_s)
-            .map(|(stop, s)| (*s, library.stops[*stop as usize].name.clone()))
+            .passenger_calls()
+            .map(|i| {
+                (
+                    main.stop_s[i],
+                    library.stops[main.stops[i] as usize].name.clone(),
+                )
+            })
             .collect(),
         trips,
     })
@@ -1940,7 +1981,7 @@ pub struct StopsReport {
 }
 
 pub fn stops_report(library: &Library, merged: &Merged) -> StopsReport {
-    let days = merged.day_count() as f32;
+    let days = merged.schedule_day_count() as f32;
     let context = RouteContext::new(library, merged);
     let mut nearest: FxHashMap<u32, f32> = FxHashMap::default();
     let mut spacing = Vec::new();
@@ -1980,7 +2021,7 @@ pub fn stops_report(library: &Library, merged: &Merged) -> StopsReport {
                 label: meta.label().to_owned(),
                 dir,
                 headsign: pattern.headsign.clone(),
-                stops: pattern.stops.len(),
+                stops: pattern.passenger_calls().count(),
                 mean_m: stats.mean_m,
                 median_m: percentile(&sorted, 0.5).unwrap_or(0.0),
                 per_km: stats.per_km,
@@ -1996,18 +2037,15 @@ pub fn stops_report(library: &Library, merged: &Merged) -> StopsReport {
                         .unwrap_or(0.0),
                 ),
             });
-            for (index, stop) in pattern.stops.iter().enumerate() {
-                let before = index
-                    .checked_sub(1)
-                    .map(|i| pattern.stop_s[index] - pattern.stop_s[i]);
-                let after = pattern
-                    .stop_s
-                    .get(index + 1)
-                    .map(|s| s - pattern.stop_s[index]);
-                for gap in [before, after].into_iter().flatten() {
-                    if gap > 0.0 {
+            for (a, b) in pattern
+                .passenger_calls()
+                .zip(pattern.passenger_calls().skip(1))
+            {
+                let gap = pattern.stop_s[b] - pattern.stop_s[a];
+                if gap > 0.0 {
+                    for stop in [pattern.stops[a], pattern.stops[b]] {
                         nearest
-                            .entry(*stop)
+                            .entry(stop)
                             .and_modify(|value| *value = value.min(gap))
                             .or_insert(gap);
                     }
@@ -2204,6 +2242,98 @@ mod tests {
         assert_eq!(both.trips_observed_per_day, 1.5);
         assert_eq!(both.days.len(), 2);
         assert!((one.speed.unwrap() - both.speed.unwrap()).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_gps_only_day_contributes_speed_and_fleet_without_diluting_passenger_service() {
+        let mut library = Library::default();
+        analysed_day(&mut library, THURSDAY, &[("T0", 7 * 3600, 0, 1200)]);
+
+        let date = ServiceDate(FRIDAY);
+        let clock = Clock::fixed(OFFSET);
+        let start = clock.service_origin(date).unwrap() + 7 * 3600;
+        let mut buffer = RtBuffer::default();
+        for vehicle in [b"V1", b"V2", b"V3"] {
+            for step in 0..5 {
+                let timestamp = (start + step * 60) as f64;
+                buffer.push_position(
+                    RawFix {
+                        fetch: timestamp,
+                        timestamp,
+                        lat: 43.0 + step as f32 * 0.003,
+                        lon: -89.0,
+                        trip_id: None,
+                        vehicle_id: Some(vehicle),
+                        route_id: Some(b"R1"),
+                        start_date: None,
+                        start_time: None,
+                        occupancy: 2,
+                        differential: false,
+                    },
+                    false,
+                );
+            }
+        }
+        let gps = crate::gps::process_gps_day(
+            &mut buffer,
+            &library.routes,
+            date,
+            &clock,
+            &crate::cube::Coverage::complete(),
+            &[],
+        )
+        .unwrap();
+        library.add_schedule(&gps.meta);
+        library.add_day(gps.cube, None).unwrap();
+
+        let joined = Merged::compute(&library, selection(&[THURSDAY]));
+        let mixed = Merged::compute(&library, selection(&[THURSDAY, FRIDAY]));
+        let joined_overview = overview(&library, &joined);
+        let mixed_overview = overview(&library, &mixed);
+        assert_eq!(mixed_overview.trips_scheduled_per_day, 12.0);
+        assert_eq!(mixed_overview.trips_observed_per_day, 1.0);
+        assert_eq!(
+            mixed_overview.service_hours_scheduled_per_day,
+            joined_overview.service_hours_scheduled_per_day
+        );
+        assert_eq!(
+            mixed_overview.service_hours_observed_per_day,
+            joined_overview.service_hours_observed_per_day
+        );
+        assert_ne!(mixed_overview.speed, joined_overview.speed);
+        assert!(mixed_overview.peak_vehicles > joined_overview.peak_vehicles);
+
+        let joined_hour = joined_overview
+            .hourly
+            .iter()
+            .find(|hour| hour.hour == 7)
+            .unwrap();
+        let mixed_hour = mixed_overview
+            .hourly
+            .iter()
+            .find(|hour| hour.hour == 7)
+            .unwrap();
+        assert_eq!(mixed_hour.trips_scheduled, joined_hour.trips_scheduled);
+        assert_eq!(mixed_hour.trips_observed, joined_hour.trips_observed);
+        assert_eq!(
+            mixed_hour.service_hours_scheduled,
+            joined_hour.service_hours_scheduled
+        );
+        assert_eq!(
+            mixed_hour.service_hours_observed,
+            joined_hour.service_hours_observed
+        );
+
+        let joined_routes = route_scores(&library, &joined);
+        let mixed_routes = route_scores(&library, &mixed);
+        assert_eq!(
+            mixed_routes[0].service_hours_per_day,
+            joined_routes[0].service_hours_per_day
+        );
+        assert_eq!(mixed_routes[0].occupancy, joined_routes[0].occupancy);
+        let joined_stops = stops_report(&library, &joined);
+        let mixed_stops = stops_report(&library, &mixed);
+        assert_eq!(mixed_stops.stops, joined_stops.stops);
     }
 
     #[test]

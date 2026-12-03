@@ -9,7 +9,7 @@
   import type {RouteScore} from '../engine/types';
   import {DASH, int, pct, ratioOf, routeName, signedPct, speed, speedUnit, toDisplaySpeed} from '../lib/format';
   import {app} from '../lib/state.svelte';
-  import {DEFINITIONS, MIN_EVENTS, TOO_FEW, coverageNote, coverageOf, isShown, sampleState, scheduleSuppressed} from '../lib/stats';
+  import {DEFINITIONS, MIN_EVENTS, TOO_FEW, coverageNote, coverageOf, isShown, sampleState, scheduleDayCount, scheduleSuppressed} from '../lib/stats';
 
   const coverage = $derived(coverageOf(app.overview));
   const withheld = $derived(scheduleSuppressed(coverage));
@@ -25,7 +25,8 @@
   /** Exports use the units in the column heading, not the engine's meters per second. */
   const speedCsv = (value: number | null | undefined) => (value === null || value === undefined ? null : Number(toDisplaySpeed(value, app.units).toFixed(2)));
   const minutesCsv = (seconds: number | null | undefined) => (seconds === null || seconds === undefined ? null : Number((seconds / 60).toFixed(1)));
-  const days = $derived(Math.max(1, app.loadedDates.length));
+  const scheduleDays = $derived(Math.max(1, scheduleDayCount(coverage)));
+  const dailyTrips = (r: RouteScore) => withheld ? null : r.trips_observed / scheduleDays;
   const onTime = (r: RouteScore) => (!withheld && isShown(r.on_time.total) ? ratioOf(r.on_time.on_time, r.on_time.total) : null);
   const late = (r: RouteScore) => (!withheld && isShown(r.on_time.total) ? ratioOf(r.on_time.late, r.on_time.total) : null);
   const sparkDomain = $derived.by(() => {
@@ -51,13 +52,13 @@
     {key: 'mid', label: `Midday, ${unit}`, title: '10 AM to 2 PM', value: r => r.speed_mid, format: r => speed(r.speed_mid, app.units), csv: r => speedCsv(r.speed_mid)},
     {key: 'peak', label: `Peak, ${unit}`, title: '7 to 9 AM and 4 to 6 PM', value: r => r.speed_peak, format: r => speed(r.speed_peak, app.units), csv: r => speedCsv(r.speed_peak)},
     {key: 'change', label: 'Change', title: 'Peak speed against midday, with a 95% interval from resampling days', value: r => r.peak_change, cell: changeCell, csv: r => r.peak_change},
-    {key: 'otp', label: 'On time', title: `Departures at timepoints within the on-time window (default \u22121 / +5 min). Shown from ${MIN_EVENTS} departures; * marks fewer than 100. ${coverage.mode === 'partial' ? `Partial: ${matchText || 'some days lack a schedule'}.` : ''}`, value: onTime, format: r => shownPct(onTime(r), r.on_time.total)},
-    {key: 'timed', label: 'Timed departures (n)', title: 'Departures at timepoints behind the on-time share', descending: true, value: r => (withheld ? null : r.on_time.total), format: r => (withheld ? DASH : int(r.on_time.total))},
+    {key: 'otp', label: 'On time', title: `Stop events at timepoints within the on-time window (default \u22121 / +5 min). Shown from ${MIN_EVENTS} events; * marks fewer than 100. ${coverage.mode === 'partial' ? `Partial: ${matchText || 'some days lack a schedule'}.` : ''}`, value: onTime, format: r => shownPct(onTime(r), r.on_time.total)},
+    {key: 'timed', label: 'Timed stop events (n)', title: 'Stop events at timepoints behind the on-time share', descending: true, value: r => (withheld ? null : r.on_time.total), format: r => (withheld ? DASH : int(r.on_time.total))},
     {key: 'late', label: 'Late', descending: true, value: late, format: r => shownPct(late(r), r.on_time.total)},
     {key: 'bunched', label: 'Bunched', title: 'Share of vehicles under a quarter of the scheduled headway. Frequent service only.', descending: true, value: r => r.headways?.bunched ?? null, format: r => (r.headways ? shownPct(r.headways.bunched, r.headways.count) : DASH)},
     {key: 'ewt', label: 'Excess wait, min', title: 'Average wait beyond what the schedule promises. Frequent service only.', descending: true, value: r => r.headways?.excess_wait_s ?? null, format: r => (r.headways && isShown(r.headways.count) && !withheld ? minutesBare(r.headways.excess_wait_s) : r.headways ? TOO_FEW : DASH), csv: r => minutesCsv(r.headways?.excess_wait_s)},
     {key: 'slowest', label: `Slowest half mile at peak, ${unit}`, left: true, clip: true, hint: r => (r.slowest ? `${r.slowest.from} to ${r.slowest.to}` : ''), value: r => r.slowest?.speed ?? null, cell: slowestCell, csv: r => (r.slowest ? `${speedCsv(r.slowest.speed)} ${unit}, ${r.slowest.from} to ${r.slowest.to}` : '')},
-    {key: 'trips', label: 'Trips a day (avg)', title: 'Trips observed per selected day, averaged', descending: true, value: r => r.trips_observed / days, format: r => int(r.trips_observed / days)},
+    {key: 'trips', label: 'Trips a day (avg)', title: 'Trips observed per day measured against the schedule', descending: true, value: dailyTrips, format: r => int(dailyTrips(r))},
     {key: 'observed', label: 'Share observed', title: DEFINITIONS.observed, descending: true, value: r => (withheld ? null : ratioOf(r.trips_observed, r.trips_scheduled)), format: r => (withheld ? DASH : pct(ratioOf(r.trips_observed, r.trips_scheduled)))},
     {key: 'am', label: `AM, ${unit}`, value: r => r.speed_am, format: r => speed(r.speed_am, app.units), csv: r => speedCsv(r.speed_am)},
     {key: 'pm', label: `PM, ${unit}`, value: r => r.speed_pm, format: r => speed(r.speed_pm, app.units), csv: r => speedCsv(r.speed_pm)},
@@ -112,7 +113,7 @@
       maxHeight="72vh"
     />
     {#if unobserved}<p class="note"><strong>{unobserved} {unobserved === 1 ? 'route has' : 'routes have'} scheduled trips but no observations.</strong> They appear in the table with blank figures. That can mean the service didn't run, or that the feed didn't report it.</p>{/if}
-    <p class="note">Speeds count time at stops and red lights and exclude terminal layovers. Without five or more days, intervals aren't shown. Units sit in the column heading: speeds in {unit}, waits and run times in minutes, shares in percent, trips per day. On-time performance and headways read "{TOO_FEW}" under {MIN_EVENTS} events, and a * marks fewer than 100. <Term topic="speed">How these are calculated</Term>.</p>
+    <p class="note">Speeds count time at stops and signals. On schedule-matched trips, the measured distance runs between the first pickup and final drop-off. Without five or more days, intervals aren't shown. Units sit in the column heading: speeds in {unit}, waits and run times in minutes, shares in percent, trips per day. On-time performance and headways read "{TOO_FEW}" under {MIN_EVENTS} events, and a * marks fewer than 100. <Term topic="speed">How these are calculated</Term>.</p>
   </section>
 
   <section class="section">

@@ -9,7 +9,7 @@
   import {findings, scopeLine} from '../lib/findings';
   import {DASH, dateLabel, datesLabel, int, minutes, pct, signedPct, speed, speedUnit, toDisplaySpeed} from '../lib/format';
   import {HOURS} from '../lib/scale';
-  import {DEFINITIONS, MIN_EVENTS, coverageNote, coverageOf, isShown, sampleText, scheduleSuppressed, share as shareOf} from '../lib/stats';
+  import {DEFINITIONS, MIN_EVENTS, coverageNote, coverageOf, isGpsDay, isShown, sampleText, scheduleSuppressed, share as shareOf} from '../lib/stats';
   import {app, feedLabel} from '../lib/state.svelte';
   import {resource} from '../lib/resource.svelte';
   import HourTimeline from '../map/HourTimeline.svelte';
@@ -59,10 +59,10 @@
     {key: 'speed', label: `Speed, ${unit}`, value: d => d.speed, format: d => speed(d.speed, app.units), csv: d => (d.speed === null ? null : Number(toDisplaySpeed(d.speed, app.units).toFixed(2))), descending: true},
     {key: 'peak', label: `Peak, ${unit}`, value: d => d.peak_speed, format: d => speed(d.peak_speed, app.units), csv: d => (d.peak_speed === null ? null : Number(toDisplaySpeed(d.peak_speed, app.units).toFixed(2))), descending: true},
     ...(speedsOnly ? [] : [
-      {key: 'ontime', label: 'On time', title: `Departures at timepoints, ${windowShort}. Withheld under ${MIN_EVENTS} departures.`, value: (d: DayRow) => shareOf(d.on_time.on_time, d.on_time.total), format: (d: DayRow) => (isShown(d.on_time.total) ? pct(shareOf(d.on_time.on_time, d.on_time.total)) : DASH), descending: true},
-      {key: 'timed', label: 'Timed departures', title: 'Sample size behind the on-time share', value: (d: DayRow) => d.on_time.total, format: (d: DayRow) => int(d.on_time.total), descending: true},
-      {key: 'observed', label: 'Trips observed', value: (d: DayRow) => d.trips_observed, format: (d: DayRow) => int(d.trips_observed), descending: true},
-      {key: 'scheduled', label: 'Trips scheduled', value: (d: DayRow) => d.trips_scheduled, format: (d: DayRow) => int(d.trips_scheduled), descending: true},
+      {key: 'ontime', label: 'On time', title: `Stop events at timepoints, ${windowShort}. Withheld under ${MIN_EVENTS} events.`, value: (d: DayRow) => shareOf(d.on_time.on_time, d.on_time.total), format: (d: DayRow) => (isShown(d.on_time.total) ? pct(shareOf(d.on_time.on_time, d.on_time.total)) : DASH), descending: true},
+      {key: 'timed', label: 'Timed stop events', title: 'Sample size behind the on-time share', value: (d: DayRow) => isGpsDay(d) ? null : d.on_time.total, format: (d: DayRow) => isGpsDay(d) ? DASH : int(d.on_time.total), descending: true},
+      {key: 'observed', label: 'Trips observed', value: (d: DayRow) => isGpsDay(d) ? null : d.trips_observed, format: (d: DayRow) => isGpsDay(d) ? DASH : int(d.trips_observed), descending: true},
+      {key: 'scheduled', label: 'Trips scheduled', value: (d: DayRow) => isGpsDay(d) ? null : d.trips_scheduled, format: (d: DayRow) => isGpsDay(d) ? DASH : int(d.trips_scheduled), descending: true},
       {key: 'share', label: 'Share observed', value: (d: DayRow) => share(d.trips_observed, d.trips_scheduled), format: (d: DayRow) => pct(share(d.trips_observed, d.trips_scheduled)), descending: true},
     ] as Column<DayRow>[]),
     {key: 'gaps', label: 'Capture gaps', title: 'Five-minute periods during scheduled service with no archived feed capture', value: d => d.empty_buckets, format: d => (d.service_buckets === 0 ? '—' : d.empty_buckets ? `${(d.empty_buckets * 5).toLocaleString('en-US')} min` : 'None')},
@@ -107,7 +107,7 @@
       </div>
       {#if !speedsOnly}
         <div class="stat" data-partial={coverage.mode === 'partial' || undefined}>
-          <dt><Term topic="ontime" def={onTimeDef}>On-time departures</Term></dt>
+          <dt><Term topic="ontime" def={onTimeDef}>On-time performance</Term></dt>
           {#if onTimeShown}
             <dd>{pct(onTimeShare)}{#if coverage.mode === 'partial'} <small>partial</small>{/if}</dd>
             <div class="sub">{windowShort} at timepoints · {pct(lateShare)} late · {sampleText(o.on_time.total)}{#if matchText} · {matchText}{/if}</div>
@@ -142,8 +142,8 @@
       <div class="stat">
         <dt><Term topic="service">Vehicles at peak</Term></dt>
         <dd>{int(o.peak_vehicles)}</dd>
-        {#if o.service_hours_observed_per_day > 0}
-          <div class="sub">{int(o.service_hours_observed_per_day)} service hours a day</div>
+        {#if o.service_hours_observed_per_day > 0 && !withheld}
+          <div class="sub">{int(o.service_hours_observed_per_day)} observed passenger-service hours per {coverage.gpsDays ? 'day with a schedule match' : 'day'}</div>
         {/if}
       </div>
     </dl>
@@ -171,7 +171,7 @@
 
     <section class="section">
       <div class="section-head">
-        <div><h2>Through the day</h2><p class="note">Pointing at any chart moves all of them. Hours with fewer than {MIN_EVENTS} timed departures are left off the on-time chart. Shaded bands mark the 7–9 AM and 4–6 PM peaks.</p></div>
+        <div><h2>Through the day</h2><p class="note">Pointing at any chart moves all of them. Hours with fewer than {MIN_EVENTS} timed stop events are left off the on-time chart. Shaded bands mark the 7–9 AM and 4–6 PM peaks.</p></div>
       </div>
       <div class="small-multiples">
         <figure>
@@ -189,7 +189,7 @@
         </figure>
         {#if !speedsOnly}
         <figure>
-          <figcaption><h3><Term topic="ontime">On-time departures at timepoints</Term></h3></figcaption>
+          <figcaption><h3><Term topic="ontime">On-time performance at timepoints</Term></h3></figcaption>
           <LineChart
             bind:hover
             label="Share of departures on time by hour"
