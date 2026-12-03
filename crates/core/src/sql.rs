@@ -30,6 +30,14 @@ fn column(columns: &HashSet<&str>, name: &str, ty: &str) -> String {
     }
 }
 
+/// -1 preserves missing or blank distances across the Arrow numeric-array boundary.
+fn shape_distance_column(names: &HashSet<&str>) -> String {
+    format!(
+        "COALESCE({}, -1::FLOAT) AS shape_dist_traveled",
+        column(names, "shape_dist_traveled", "FLOAT")
+    )
+}
+
 /// Which columns an object has, since older files lack some that newer ones carry.
 pub fn describe_query(alias: &str) -> Result<String, String> {
     Ok(format!(
@@ -149,18 +157,22 @@ pub fn schedule_query_with_headsigns(
             ],
             "",
         ),
-        "shapes" => table_query(
-            columns,
-            alias,
-            &[
-                ("shape_id", "VARCHAR"),
-                ("shape_pt_sequence", "INTEGER"),
-                ("shape_pt_lat", "DOUBLE"),
-                ("shape_pt_lon", "DOUBLE"),
-            ],
-            // These go straight to typed arrays, where a null would read as a number.
-            " WHERE TRY_CAST(shape_pt_sequence AS INTEGER) IS NOT NULL AND TRY_CAST(shape_pt_lat AS DOUBLE) IS NOT NULL AND TRY_CAST(shape_pt_lon AS DOUBLE) IS NOT NULL",
-        ),
+        "shapes" => {
+            let alias = checked_alias(alias)?;
+            let names = columns.iter().map(String::as_str).collect();
+            let id = column(&names, "shape_id", "VARCHAR");
+            let sequence = column(&names, "shape_pt_sequence", "INTEGER");
+            let lat = column(&names, "shape_pt_lat", "DOUBLE");
+            let lon = column(&names, "shape_pt_lon", "DOUBLE");
+            let distance = shape_distance_column(&names);
+            // Typed arrays need explicit defaults for missing optional values.
+            Ok(format!(
+                "SELECT {id} AS shape_id, {sequence} AS shape_pt_sequence,
+                    {lat} AS shape_pt_lat, {lon} AS shape_pt_lon, {distance}
+                 FROM read_parquet({alias})
+                 WHERE {sequence} IS NOT NULL AND {lat} IS NOT NULL AND {lon} IS NOT NULL"
+            ))
+        }
         "trips" => table_query(
             columns,
             alias,
@@ -184,18 +196,18 @@ pub fn schedule_query_with_headsigns(
             };
             let headsign = if stop_headsigns {
                 format!(
-                    ", {} AS stop_headsign, COALESCE({}, -1::FLOAT) AS shape_dist_traveled",
-                    column(&names, "stop_headsign", "VARCHAR"),
-                    column(&names, "shape_dist_traveled", "FLOAT")
+                    ", {} AS stop_headsign",
+                    column(&names, "stop_headsign", "VARCHAR")
                 )
             } else {
                 String::new()
             };
             Ok(format!(
-                "SELECT {trip} AS trip_id, {stop} AS stop_id, COALESCE({sequence}, 0) AS stop_sequence, {arrival} AS arrival_time, {departure} AS departure_time, {timepoint} AS timepoint, COALESCE({pickup}, 0::UTINYINT) AS pickup_type, COALESCE({drop_off}, 0::UTINYINT) AS drop_off_type{headsign} FROM read_parquet({alias})",
+                "SELECT {trip} AS trip_id, {stop} AS stop_id, COALESCE({sequence}, 0) AS stop_sequence, {arrival} AS arrival_time, {departure} AS departure_time, {timepoint} AS timepoint, COALESCE({pickup}, 0::UTINYINT) AS pickup_type, COALESCE({drop_off}, 0::UTINYINT) AS drop_off_type, {distance}{headsign} FROM read_parquet({alias})",
                 trip = column(&names, "trip_id", "VARCHAR"),
                 stop = column(&names, "stop_id", "VARCHAR"),
                 sequence = column(&names, "stop_sequence", "INTEGER"),
+                distance = shape_distance_column(&names),
                 pickup = column(&names, "pickup_type", "UTINYINT"),
                 drop_off = column(&names, "drop_off_type", "UTINYINT"),
                 arrival = column(&names, "arrival_time", "VARCHAR"),

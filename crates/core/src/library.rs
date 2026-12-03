@@ -33,6 +33,8 @@ struct Remap {
     patterns: Vec<u32>,
 }
 
+type PatternKey = (u32, u8, String, StopCalls, Vec<i32>);
+
 /// Every analysed day for one feed, on shared indexes.
 #[derive(Default)]
 pub struct Library {
@@ -46,7 +48,7 @@ pub struct Library {
     pub corridors: Vec<Corridor>,
     corridor_ids: FxHashMap<CorridorKey, u32>,
     pub patterns: Vec<Pattern>,
-    pattern_ids: FxHashMap<(u32, u8, String, StopCalls), u32>,
+    pattern_ids: FxHashMap<PatternKey, u32>,
     pub days: BTreeMap<u32, DayCube>,
     pub events: FxHashMap<u32, Vec<StopEvent>>,
     pub center: (f64, f64),
@@ -184,7 +186,21 @@ impl Library {
             .copied()
             .zip(pattern.access.iter().copied())
             .collect();
-        let key = (route, pattern.dir, pattern.shape_id.clone(), calls);
+        // A single shape can serve the same stop IDs on different passes.
+        // Ten-meter buckets distinguish those placements without depending on
+        // incidental sub-meter changes in projection between schedule versions.
+        let stop_places = pattern
+            .stop_s
+            .iter()
+            .map(|s| (s / 10.0).round() as i32)
+            .collect();
+        let key = (
+            route,
+            pattern.dir,
+            pattern.shape_id.clone(),
+            calls,
+            stop_places,
+        );
         if let Some(index) = self.pattern_ids.get(&key) {
             self.patterns[*index as usize].trip_count += pattern.trip_count;
             return *index;

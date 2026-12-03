@@ -420,7 +420,7 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
             target.pushStopTimes(tripOffsets, tripBytes, stopOffsets, stopBytes, numberColumn(batch, 'stop_sequence'),
               arrivalOffsets, arrivalBytes, departureOffsets, departureBytes, numberColumn(batch, 'timepoint'),
               numberColumn(batch, 'pickup_type'), numberColumn(batch, 'drop_off_type'),
-              ctaBus ? numberColumn(batch, 'shape_dist_traveled') : undefined);
+              numberColumn(batch, 'shape_dist_traveled'));
             if (ctaBus) {
               const [headsignOffsets, headsignBytes] = textColumn(batch, 'stop_headsign');
               target.pushStopHeadsigns(tripOffsets, tripBytes, numberColumn(batch, 'stop_sequence'), headsignOffsets, headsignBytes);
@@ -430,7 +430,7 @@ async function loadSchedule(run: Run, choice: ScheduleChoice, label: string) {
           await stream(run, sql, batch => {
             const [shapeOffsets, shapeBytes] = textColumn(batch, 'shape_id');
             target.pushShapes(shapeOffsets, shapeBytes, numberColumn(batch, 'shape_pt_sequence'),
-              numberColumn(batch, 'shape_pt_lat'), numberColumn(batch, 'shape_pt_lon'));
+              numberColumn(batch, 'shape_pt_lat'), numberColumn(batch, 'shape_pt_lon'), numberColumn(batch, 'shape_dist_traveled'));
           });
         } else if (table === 'routes') {
           for (const route of await routeLabelsOf(run, sql)) {

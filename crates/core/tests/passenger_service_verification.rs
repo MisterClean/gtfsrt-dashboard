@@ -62,9 +62,9 @@ fn add_fix(buffer: &mut RtBuffer, timestamp: f64, trip: &str, lat: f64, lon: f64
 
 fn schedule() -> Schedule {
     let mut builder = route_builder("passenger-boundaries");
-    builder.add_trip(TRIP, ROUTE, "weekday", Some(0), Some("shape"), "");
     builder.add_shape_point("shape", 1, latitude(0), LONGITUDE);
     builder.add_shape_point("shape", 2, latitude(4000), LONGITUDE);
+    builder.add_trip(TRIP, ROUTE, "weekday", Some(0), Some("shape"), "");
     for (index, (id, meters, time)) in [
         ("origin", 1000, START),
         ("middle", 2000, START + 60),
@@ -83,7 +83,13 @@ fn schedule() -> Schedule {
             Some(true),
         );
     }
-    builder.build().unwrap()
+    let schedule = builder.build().unwrap();
+    let pattern = &schedule.patterns[0];
+    assert_eq!(pattern.shape_id, "shape");
+    assert!(!pattern.synthetic_shape);
+    assert!((990.0..1010.0).contains(&pattern.stop_s[0]));
+    assert!((990.0..1010.0).contains(&(pattern.length_m - pattern.stop_s[2])));
+    schedule
 }
 
 fn analyze(schedule: &Schedule, positions: &[(i32, i32)]) -> DayResult {
@@ -307,6 +313,11 @@ fn dropoff_only_calls_record_arrivals_without_creating_boarding_headways() {
         }
     }
     let schedule = builder.build().unwrap();
+    let pattern = &schedule.patterns[0];
+    assert!(!pattern.synthetic_shape);
+    let (first, last) = pattern.passenger_stops().unwrap();
+    assert!(pattern.stop_s[first] > 900.0);
+    assert!(pattern.length_m - pattern.stop_s[last] > 1400.0);
     let result = run_day(&schedule, &mut buffer, &clock);
 
     for events in result.events.as_chunks::<3>().0 {
@@ -420,6 +431,11 @@ fn loop_variants_align_each_terminal_visit_to_its_own_position() {
         }
     }
     let schedule = builder.build().unwrap();
+    assert_eq!(schedule.patterns.len(), 2);
+    for pattern in &schedule.patterns {
+        assert!(!pattern.synthetic_shape);
+        assert!((1550.0..1560.0).contains(&pattern.stop_s[2]));
+    }
     let result = run_day(&schedule, &mut buffer, &clock);
     assert_eq!(result.cube.quality.trips_complete, 3);
     let (library, merged) = merged_day(&schedule, result);
@@ -508,4 +524,95 @@ fn occupancy_counts_only_matched_points_inside_supported_passenger_service() {
         .unwrap()
         .occupancy;
     assert_eq!(counts, [0, 2, 2, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn a_single_terminal_gps_excursion_does_not_start_passenger_service() {
+    let schedule = schedule();
+    let result = analyze(
+        &schedule,
+        &[
+            (-720, 900),
+            (-660, 1000),
+            (-600, 1040),
+            (-540, 1000),
+            (-480, 1000),
+            (-420, 1000),
+            (-360, 1000),
+            (-300, 1000),
+            (-240, 1000),
+            (-180, 1000),
+            (-120, 1000),
+            (-60, 1000),
+            (0, 1000),
+            (30, 1500),
+            (60, 2000),
+            (90, 2500),
+            (120, 3000),
+            (180, 3200),
+        ],
+    );
+    let service_seconds: f64 = result
+        .cube
+        .route_hours
+        .iter()
+        .map(|row| row.service_seconds_observed)
+        .sum();
+    let departure = result
+        .events
+        .iter()
+        .find(|event| event.stop_index == 0)
+        .unwrap();
+    assert!(
+        (departure.observed - START).abs() < 15,
+        "first pickup: {departure:?}"
+    );
+    assert!(
+        (110.0..=125.0).contains(&service_seconds),
+        "{service_seconds}"
+    );
+}
+
+#[test]
+fn a_single_gps_excursion_does_not_arrive_at_the_final_dropoff() {
+    let schedule = schedule();
+    let result = analyze(
+        &schedule,
+        &[
+            (-30, 950),
+            (0, 1000),
+            (30, 1500),
+            (60, 2000),
+            (90, 2500),
+            (120, 2940),
+            (180, 2990),
+            (240, 2940),
+            (300, 2940),
+            (360, 2940),
+            (420, 2940),
+            (480, 2940),
+            (510, 2940),
+            (540, 3000),
+            (570, 3200),
+        ],
+    );
+    let service_seconds: f64 = result
+        .cube
+        .route_hours
+        .iter()
+        .map(|row| row.service_seconds_observed)
+        .sum();
+    let arrival = result
+        .events
+        .iter()
+        .find(|event| event.stop_index == 2)
+        .unwrap();
+    assert!(
+        (arrival.observed - START - 530).abs() < 15,
+        "final dropoff: {arrival:?}"
+    );
+    assert!(
+        (510.0..=545.0).contains(&service_seconds),
+        "{service_seconds}"
+    );
 }

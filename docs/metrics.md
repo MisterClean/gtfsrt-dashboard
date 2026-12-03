@@ -59,7 +59,7 @@ CTA rail reports GPS speeds by route. Without a scheduled trip match, speeds can
 
 ### Patterns
 
-Trips with the same shape, route, direction and stop list form one pattern. A trip with no shape gets a straight-line path through its stops, which is marked as synthetic. Blank stop times are interpolated by distance between the known times either side.
+Trips with the same shape, route, direction, ordered stop visits and pickup/drop-off rules form one pattern. A trip with no shape gets a straight-line path through its stops, which is marked as synthetic. Blank stop times are interpolated by distance between the known times either side.
 
 ### Map-matching
 
@@ -78,7 +78,7 @@ Line length is measured after removing **stop spikes**. Some agencies draw each 
 
 ### Stop positions
 
-Stops are placed along the line by dynamic programming over every pass of the line near each stop. The result keeps stops in order and minimizes their total distance from the line. Distances are measured on the line rather than taken from `shape_dist_traveled`, whose units vary between agencies.
+Stops are placed along the line by dynamic programming over every pass of the line near each stop. The result keeps stops in order and minimizes their total distance from the line. Where multiple passes fit, published `shape_dist_traveled` values in the shape and stop tables can identify the intended visit. These use the agency’s own unit. Reported distances use meters along the mapped line. Without usable published distances, overlapping visits that also fit the same stop order can remain ambiguous. [GTFS Schedule reference](https://gtfs.org/documentation/schedule/reference/#shapestxt)
 
 ## Speed
 
@@ -300,7 +300,7 @@ A feed that reports differential updates gets a warning, because the archive doe
 
 These came out of independent validation against raw data, and each is small enough on the agencies tested to leave as it is. See [validation](validation.md) for the measurements.
 
-- **A position cannot confirm boarding.** A crossing of the passenger-facing edge of the stop zone is a proxy for a departure or arrival. A vehicle repositioning beyond that edge can still produce an apparent stop event.
+- **A position cannot confirm boarding.** A crossing of the passenger-facing edge of the stop zone is a proxy for a departure or arrival. One apparent crossing of up to 60 m can be rejected when the next report promptly returns within 15 m of the previous location and fits the approach more closely. Sustained repositioning across the boundary can still produce an apparent stop event.
 - **A vehicle reporting its trip long before starting can lock on mid-line.** Only the first fix on the line seeds the match, so its first position decides which pass it starts from.
 - **One trip ID run by two vehicles counts twice in on-time performance.** This is rare: 26 events on 3 trips in a day of King County Metro service.
 - **Buses that leave the shape stay noisy.** Where vehicles regularly run a different path from the published shape, stop events and some hourly speeds on that route are unreliable. Madison's Route S is the clearest case found.

@@ -5,7 +5,7 @@
 //! street segments ([`SegKey`]) defined by a geographic grid rather than by
 //! shape IDs, which lets results merge across schedule versions.
 
-use crate::geo::{Polyline, assign_stop_positions, remove_spikes};
+use crate::geo::{Polyline, assign_stop_positions, remove_spikes_by, valid_coordinate};
 use crate::time::ServiceDate;
 use chrono::Weekday;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -368,7 +368,7 @@ pub struct ScheduleBuilder {
     stop_ids: FxHashMap<String, u32>,
     shape_ids: FxHashMap<String, u32>,
     shape_names: Vec<String>,
-    shape_points: Vec<Vec<(i32, f64, f64)>>,
+    shape_points: Vec<Vec<ShapePoint>>,
     trips: Vec<RawTrip>,
     trip_ids: FxHashMap<String, u32>,
     services: Vec<Service>,
@@ -377,6 +377,13 @@ pub struct ScheduleBuilder {
     /// Rows naming something the schedule doesn't define, or with no usable location.
     skipped_rows: usize,
     warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct ShapePoint {
+    sequence: i32,
+    location: (f64, f64),
+    distance: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -422,6 +429,18 @@ impl ScheduleBuilder {
     }
 
     pub fn add_shape_point(&mut self, shape_id: &str, sequence: i32, lat: f64, lon: f64) {
+        self.add_shape_point_with_distance(shape_id, sequence, lat, lon, None);
+    }
+
+    /// Adds a vertex with an optional cumulative distance in the producer's units.
+    pub fn add_shape_point_with_distance(
+        &mut self,
+        shape_id: &str,
+        sequence: i32,
+        lat: f64,
+        lon: f64,
+        shape_dist_traveled: Option<f32>,
+    ) {
         let index = match self.shape_ids.get(shape_id) {
             Some(index) => *index,
             None => {
@@ -432,7 +451,11 @@ impl ScheduleBuilder {
                 index
             }
         };
-        self.shape_points[index as usize].push((sequence, lat, lon));
+        self.shape_points[index as usize].push(ShapePoint {
+            sequence,
+            location: (lat, lon),
+            distance: shape_dist_traveled.filter(|value| value.is_finite() && *value >= 0.0),
+        });
     }
 
     fn service_index(&mut self, service_id: &str) -> u32 {
@@ -593,12 +616,14 @@ impl ScheduleBuilder {
         let center = stop_center(&self.stops);
         let grid = Grid::for_latitude(center.0);
 
-        let mut lines: Vec<Option<Polyline>> = Vec::with_capacity(self.shape_points.len());
-        for points in &mut self.shape_points {
-            points.sort_unstable_by_key(|p| p.0);
-            let latlon: Vec<(f64, f64)> = points.iter().map(|p| (p.1, p.2)).collect();
-            lines.push(Polyline::from_lat_lon(&remove_spikes(&latlon)));
-        }
+        let lines: Vec<_> = self
+            .shape_points
+            .iter_mut()
+            .map(|points| {
+                points.sort_unstable_by_key(|point| point.sequence);
+                CompiledShape::new(points)
+            })
+            .collect();
 
         let mut compiler = PatternCompiler::new(&self.stops, grid, &lines, &self.shape_names);
         let mut trips = Vec::with_capacity(self.trips.len());
@@ -748,12 +773,127 @@ fn interpolate_times(arrival: &mut [i32], departure: &mut [i32], positions: &[f3
     true
 }
 
+struct CompiledShape {
+    line: Polyline,
+    distances: Vec<(f32, f32)>,
+}
+
+impl CompiledShape {
+    fn new(points: &[ShapePoint]) -> Option<Self> {
+        let kept = remove_spikes_by(points, |point| point.location);
+        let locations: Vec<_> = kept.iter().map(|point| point.location).collect();
+        let line = Polyline::from_lat_lon(&locations)?;
+        let distances = Self::distance_anchors(points, &kept, &line).unwrap_or_default();
+        Some(Self { line, distances })
+    }
+
+    fn distance_anchors(
+        points: &[ShapePoint],
+        kept: &[ShapePoint],
+        line: &Polyline,
+    ) -> Option<Vec<(f32, f32)>> {
+        // Validate the original order, including vertices removed as stop spikes.
+        let mut published = points.iter().filter_map(|point| point.distance);
+        let first = published.next()?;
+        published.try_fold(first, |previous, next| (next >= previous).then_some(next))?;
+
+        let mut line_index = 0;
+        let mut anchors: Vec<(f32, f32)> = Vec::new();
+        let mut plateau_start = 0.0;
+        for point in kept {
+            let (lat, lon) = point.location;
+            if valid_coordinate(lat, lon)
+                && line.xy.get(line_index) == Some(&line.frame.to_xy(lat, lon))
+            {
+                if let Some(distance) = point.distance {
+                    let meters = line.cum[line_index];
+                    if let Some(last) = anchors.last_mut()
+                        && last.0 == distance
+                    {
+                        // Short plateaus are common around vertices in producer feeds.
+                        // A long one cannot distinguish physically separate passes.
+                        if meters - plateau_start > 40.0 {
+                            return None;
+                        }
+                        last.1 = f32::midpoint(plateau_start, meters);
+                    } else {
+                        plateau_start = meters;
+                        anchors.push((distance, meters));
+                    }
+                }
+                // Polyline also removes near-duplicate points. Advance only when
+                // this vertex survived that pass.
+                line_index += 1;
+            }
+        }
+        let &(first_distance, first_meters) = anchors.first()?;
+        let &(last_distance, last_meters) = anchors.last()?;
+        let scale =
+            f64::from(last_meters - first_meters) / f64::from(last_distance - first_distance);
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        for pair in anchors.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let meters = f64::from(b.1 - a.1);
+            let expected = f64::from(b.0 - a.0) * scale;
+            // Allow rounding and cleaned stop spikes, but reject grossly
+            // inconsistent distance intervals regardless of the chosen units.
+            if (meters - expected).abs() > 30.0 + 4.0 * meters.min(expected) {
+                return None;
+            }
+        }
+        Some(anchors)
+    }
+
+    fn distance_hints(&self, rows: &[StopTimeRow]) -> Vec<u32> {
+        if self.distances.len() < 2 {
+            return Vec::new();
+        }
+        let mut hints = Vec::with_capacity(rows.len());
+        let mut previous = -1.0;
+        for row in rows {
+            let distance = row.shape_dist_traveled;
+            if distance >= 0.0 {
+                if distance < previous {
+                    return Vec::new();
+                }
+                previous = distance;
+            }
+            // Bits give the placement cache a stable key with a canonical NaN
+            // standing for an absent or unbracketed hint.
+            hints.push(self.meters_at(distance).unwrap_or(f32::NAN).to_bits());
+        }
+        if hints.iter().all(|&bits| f32::from_bits(bits).is_nan()) {
+            hints.clear();
+        }
+        hints
+    }
+
+    fn meters_at(&self, distance: f32) -> Option<f32> {
+        let index = self.distances.partition_point(|point| point.0 < distance);
+        let &(upper, end) = self.distances.get(index)?;
+        if distance == upper {
+            return Some(end);
+        }
+        let &(lower, start) = self.distances.get(index.checked_sub(1)?)?;
+        let fraction = (distance - lower) / (upper - lower);
+        Some(start + fraction * (end - start))
+    }
+}
+
+#[derive(Default)]
+struct PatternVariants {
+    by_hints: FxHashMap<Vec<u32>, u32>,
+    placements: Vec<u32>,
+}
+
 struct PatternCompiler<'a> {
     stops: &'a [StopMeta],
     grid: Grid,
-    lines: &'a [Option<Polyline>],
+    lines: &'a [Option<CompiledShape>],
     shape_names: &'a [String],
-    pattern_ids: FxHashMap<(Option<u32>, u32, u8, StopCalls), u32>,
+    pattern_ids: FxHashMap<(Option<u32>, u32, u8, StopCalls), PatternVariants>,
     bin_cache: FxHashMap<(u32, u32, u8, [u32; 2]), Vec<Bin>>,
     seg_ids: FxHashMap<SegKey, u32>,
     patterns: Vec<Pattern>,
@@ -767,7 +907,7 @@ impl<'a> PatternCompiler<'a> {
     fn new(
         stops: &'a [StopMeta],
         grid: Grid,
-        lines: &'a [Option<Polyline>],
+        lines: &'a [Option<CompiledShape>],
         shape_names: &'a [String],
     ) -> Self {
         Self {
@@ -795,7 +935,16 @@ impl<'a> PatternCompiler<'a> {
             .shape
             .filter(|shape| self.lines.get(*shape as usize).is_some_and(Option::is_some));
         let key = (shape, trip.route, trip.direction, calls);
-        if let Some(index) = self.pattern_ids.get(&key) {
+        let hints = shape.map_or_else(Vec::new, |shape| {
+            self.lines[shape as usize]
+                .as_ref()
+                .map_or_else(Vec::new, |shape| shape.distance_hints(rows))
+        });
+        if let Some(index) = self
+            .pattern_ids
+            .get(&key)
+            .and_then(|variants| variants.by_hints.get(&hints))
+        {
             return Some(*index);
         }
         let (shape_key, route, direction, _) = key;
@@ -825,7 +974,21 @@ impl<'a> PatternCompiler<'a> {
                 line.frame.to_xy(stop.lat, stop.lon)
             })
             .collect();
-        let stop_s = assign_stop_positions(line, &stop_xy);
+        let stop_s = if hints.is_empty() {
+            assign_stop_positions(line, &stop_xy)
+        } else {
+            let hints: Vec<_> = hints.iter().copied().map(f32::from_bits).collect();
+            crate::geo::assign_stop_positions_with_hints(line, &stop_xy, &hints)
+        };
+        if let Some(variants) = self.pattern_ids.get_mut(&key)
+            && let Some(&index) = variants
+                .placements
+                .iter()
+                .find(|&&index| self.patterns[index as usize].stop_s == stop_s)
+        {
+            variants.by_hints.insert(hints, index);
+            return Some(index);
+        }
         let length_m = line.length();
         // Match against the whole shape, but only draw and index passenger streets.
         let (path, bins) = match passenger_stops(&access) {
@@ -858,7 +1021,9 @@ impl<'a> PatternCompiler<'a> {
             path,
         });
         self.pattern_line.push(line_index);
-        self.pattern_ids.insert(key, index);
+        let variants = self.pattern_ids.entry(key).or_default();
+        variants.placements.push(index);
+        variants.by_hints.insert(hints, index);
         Some(index)
     }
 
@@ -867,8 +1032,10 @@ impl<'a> PatternCompiler<'a> {
             return *index;
         }
         let line = self.lines[shape as usize]
-            .clone()
-            .expect("pattern_for only passes shapes whose line exists");
+            .as_ref()
+            .expect("pattern_for only passes shapes whose line exists")
+            .line
+            .clone();
         let index = self.polylines.len() as u32;
         self.polylines.push(line);
         self.line_ids.insert(shape, index);
@@ -1092,6 +1259,220 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LOOP_DATE: ServiceDate = ServiceDate(20261120);
+    const LOOP_SHAPE: [([f32; 2], f32); 9] = [
+        ([0.0, 0.0], 0.0),
+        ([0.0, 200.0], 200.0),
+        ([200.0, 200.0], 400.0),
+        ([200.0, 0.0], 600.0),
+        ([-200.0, 0.0], 1000.0),
+        ([-200.0, 200.0], 1200.0),
+        ([0.0, 200.0], 1400.0),
+        ([0.0, 700.0], 1900.0),
+        ([0.0, 1200.0], 2400.0),
+    ];
+    const LOOP_START: i32 = 8 * 3600;
+
+    fn loop_schedule(
+        unit: impl Fn(f32) -> f32,
+        shape_distance: impl Fn(usize, f32) -> Option<f32>,
+        trip_terminals: &[(&str, Option<f32>)],
+    ) -> Schedule {
+        let frame = crate::geo::LocalFrame::new(41.9, -87.65);
+        let mut builder = ScheduleBuilder::new("published-distance");
+        builder.add_calendar_date("service", LOOP_DATE.0, 1);
+        builder.add_route(RouteMeta {
+            id: "loop".into(),
+            short_name: "loop".into(),
+            long_name: String::new(),
+            route_type: Some(3),
+            color: String::new(),
+            text_color: String::new(),
+        });
+        for (i, (point, meters)) in LOOP_SHAPE.into_iter().enumerate() {
+            let (lat, lon) = frame.to_lat_lon(point);
+            builder.add_shape_point_with_distance(
+                "shape",
+                i as i32,
+                lat,
+                lon,
+                shape_distance(i, unit(meters)),
+            );
+        }
+        for (i, (point, _)) in LOOP_SHAPE[6..].iter().enumerate() {
+            let (lat, lon) = frame.to_lat_lon(*point);
+            builder.add_stop(StopMeta {
+                id: i.to_string(),
+                code: String::new(),
+                name: String::new(),
+                lat,
+                lon,
+            });
+        }
+        for &(trip, first_distance) in trip_terminals {
+            builder.add_trip(trip, "loop", "service", Some(0), Some("shape"), "");
+            for (i, &(_, meters)) in LOOP_SHAPE[6..].iter().enumerate() {
+                let time = LOOP_START + meters as i32 / 5;
+                let distance = if i == 0 { first_distance } else { Some(meters) };
+                builder.add_stop_time_with_options(
+                    trip,
+                    &i.to_string(),
+                    i as i32,
+                    Some(time),
+                    Some(time),
+                    StopTimeOptions {
+                        shape_dist_traveled: distance.map(&unit),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn published_distances_select_the_passenger_visit_and_split_only_distinct_placements() {
+        for factor in [0.001, 1.0, 3.28084] {
+            let schedule = loop_schedule(
+                |meters| (meters + 90.0) * factor,
+                |i, distance| (i % 2 == 0).then_some(distance),
+                &[
+                    ("early", Some(200.0)),
+                    ("late", Some(1400.0)),
+                    ("same-late", Some(1402.0)),
+                ],
+            );
+            let early = schedule.trips[schedule.trip_lookup["early"] as usize].pattern;
+            let late = schedule.trips[schedule.trip_lookup["late"] as usize].pattern;
+            assert_ne!(early, late, "scale {factor}");
+            assert_eq!(
+                schedule.trips[schedule.trip_lookup["same-late"] as usize].pattern,
+                late
+            );
+            let early = &schedule.patterns[early as usize];
+            let late = &schedule.patterns[late as usize];
+            assert!((early.stop_s[0] - 200.0).abs() < 1.0);
+            assert!((late.stop_s[0] - 1400.0).abs() < 1.0, "{:?}", late.stop_s);
+            assert_eq!(early.stop_s[1..], late.stop_s[1..]);
+            assert!((late.bins[0].s0 - 1400.0).abs() < 1.0);
+
+            let mut library = crate::library::Library::default();
+            let mut meta = schedule.meta();
+            library.add_schedule(&meta);
+            assert_eq!(library.patterns.len(), 2);
+            meta.digest.push_str("-repeat");
+            library.add_schedule(&meta);
+            assert_eq!(library.patterns.len(), 2);
+        }
+    }
+
+    #[test]
+    fn short_published_distance_plateaus_keep_the_shape_calibrated() {
+        let frame = crate::geo::LocalFrame::new(41.9, -87.65);
+        let points =
+            [(0.0, 0.0), (100.0, 1.0), (120.0, 1.0), (220.0, 2.0)].map(|(meters, distance)| {
+                ShapePoint {
+                    sequence: meters as i32,
+                    location: frame.to_lat_lon([meters, 0.0]),
+                    distance: Some(distance),
+                }
+            });
+        let shape = CompiledShape::new(&points).unwrap();
+        assert!((shape.meters_at(1.0).unwrap() - 110.0).abs() < 0.1);
+        assert!((shape.meters_at(1.5).unwrap() - 165.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn dubious_distances_keep_geometric_stop_placement() {
+        for scenario in 0..5 {
+            let start = match scenario {
+                3 => 1450.0, // points beyond the repeated stop
+                4 => 3000.0, // out of range
+                _ => 1400.0,
+            };
+            let schedule = loop_schedule(
+                |meters| meters,
+                |i, distance| match scenario {
+                    0 => None,
+                    1 if i == 3 => Some(50.0),   // not cumulative
+                    2 if i == 7 => Some(2399.0), // implausible local scale
+                    _ => Some(distance),
+                },
+                &[("trip", Some(start))],
+            );
+            assert!(
+                (schedule.patterns[0].stop_s[0] - 200.0).abs() < 1.0,
+                "scenario {scenario}"
+            );
+        }
+        let mut schedule = loop_schedule(
+            |meters| meters,
+            |_, distance| Some(distance),
+            &[("trip", None)],
+        );
+        assert!((schedule.patterns.remove(0).stop_s[0] - 200.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn pullout_past_the_first_stop_does_not_count_as_passenger_service() {
+        use crate::cube::Coverage;
+        use crate::day::process_day;
+        use crate::rt::{RawFix, RtBuffer};
+        use crate::time::Clock;
+
+        let schedule = loop_schedule(
+            |meters| meters / 1000.0,
+            |_, distance| Some(distance),
+            &[("trip", Some(1400.0))],
+        );
+        let frame = crate::geo::LocalFrame::new(41.9, -87.65);
+        let clock = Clock::fixed(-6 * 3600);
+        let mut now = clock.service_origin(LOOP_DATE).unwrap() + i64::from(LOOP_START);
+        let mut buffer = RtBuffer::default();
+        for (i, pair) in LOOP_SHAPE.windows(2).enumerate() {
+            let [(a, s0), (b, s1)] = [pair[0], pair[1]];
+            let steps = ((s1 - s0) / 50.0) as u32;
+            for j in u32::from(i > 0)..=steps {
+                let f = j as f32 / steps as f32;
+                let (lat, lon) =
+                    frame.to_lat_lon([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
+                buffer.push(RawFix {
+                    fetch: now as f64,
+                    timestamp: now as f64,
+                    lat: lat as f32,
+                    lon: lon as f32,
+                    trip_id: Some(b"trip"),
+                    vehicle_id: Some(b"bus"),
+                    route_id: Some(b"loop"),
+                    start_date: None,
+                    start_time: None,
+                    occupancy: -1,
+                    differential: false,
+                });
+                now += 10;
+            }
+        }
+        let day = process_day(
+            &schedule,
+            &mut buffer,
+            LOOP_DATE,
+            &clock,
+            &Coverage::complete(),
+            &[],
+        )
+        .unwrap();
+        let departure = day
+            .events
+            .iter()
+            .find(|event| event.stop_index == 0)
+            .unwrap();
+        assert!(
+            (departure.observed - departure.scheduled).abs() < 15,
+            "{departure:?}"
+        );
+        assert!((930.0..970.0).contains(&day.cube.quality.meters_kept));
+    }
 
     #[test]
     fn parses_overnight_times_and_rejects_invalid_ones() {

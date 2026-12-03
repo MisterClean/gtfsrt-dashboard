@@ -306,15 +306,27 @@ impl Engine {
         sequence: &[i32],
         lat: &[f64],
         lon: &[f64],
+        shape_dist_traveled: &[f32],
     ) -> Result<(), JsError> {
         check_lengths(
             sequence.len(),
-            &[lat.len(), lon.len(), shape_offsets.len().saturating_sub(1)],
+            &[
+                lat.len(),
+                lon.len(),
+                shape_dist_traveled.len(),
+                shape_offsets.len().saturating_sub(1),
+            ],
         )?;
         let builder = self.builder()?;
         let shape = TextColumn::new(shape_offsets, shape_bytes);
         for row in 0..sequence.len() {
-            builder.add_shape_point(shape.text(row), sequence[row], lat[row], lon[row]);
+            builder.add_shape_point_with_distance(
+                shape.text(row),
+                sequence[row],
+                lat[row],
+                lon[row],
+                Some(shape_dist_traveled[row]),
+            );
         }
         Ok(())
     }
@@ -336,7 +348,7 @@ impl Engine {
         timepoint: &[i8],
         pickup_type: &[u8],
         drop_off_type: &[u8],
-        shape_dist_traveled: Option<Vec<f32>>,
+        shape_dist_traveled: &[f32],
     ) -> Result<(), JsError> {
         check_lengths(
             sequence.len(),
@@ -344,9 +356,7 @@ impl Engine {
                 timepoint.len(),
                 pickup_type.len(),
                 drop_off_type.len(),
-                shape_dist_traveled
-                    .as_ref()
-                    .map_or(sequence.len(), Vec::len),
+                shape_dist_traveled.len(),
                 trip_offsets.len().saturating_sub(1),
                 stop_offsets.len().saturating_sub(1),
                 arrival_offsets.len().saturating_sub(1),
@@ -371,7 +381,7 @@ impl Engine {
                         value => Some(value == 1),
                     },
                     access: StopAccess::from_gtfs(pickup_type[row], drop_off_type[row]),
-                    shape_dist_traveled: shape_dist_traveled.as_ref().map(|column| column[row]),
+                    shape_dist_traveled: Some(shape_dist_traveled[row]),
                 },
             );
         }

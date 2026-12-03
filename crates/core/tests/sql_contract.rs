@@ -152,7 +152,8 @@ fn stop_access_defaults_and_cta_distances_survive_the_parquet_query() {
     let directory = fixture("stop-access");
     duckdb(
         &directory,
-        "COPY (SELECT * FROM (VALUES ('1', '1312'), ('2', ''), ('', NULL)) AS t(pickup_type, shape_dist_traveled)) TO 'access.parquet' (FORMAT parquet);",
+        "COPY (SELECT * FROM (VALUES ('1', '1312'), ('2', ''), ('', NULL))
+          AS t(pickup_type, shape_dist_traveled)) TO 'access.parquet' (FORMAT parquet);",
     );
     let names = columns(&directory, "access.parquet");
     let sql = schedule_query_with_headsigns("stop_times", &names, "access.parquet", true).unwrap();
@@ -165,6 +166,40 @@ fn stop_access_defaults_and_cta_distances_survive_the_parquet_query() {
     assert_eq!(
         rows,
         "0,0,-1.0,UTINYINT,FLOAT\n1,0,1312.0,UTINYINT,FLOAT\n2,0,-1.0,UTINYINT,FLOAT"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "needs the duckdb CLI"]
+fn shape_distances_preserve_zero_and_distinguish_missing_or_blank_values() {
+    let directory = fixture("shape-distance");
+    duckdb(
+        &directory,
+        "COPY (SELECT 'shape' AS shape_id, 41 AS shape_pt_lat, -87 AS shape_pt_lon, *
+          FROM (VALUES ('0', '1'), ('12.3', '2'), ('', '3'), ('4', 'bad'))
+          AS d(shape_dist_traveled, shape_pt_sequence)) TO 'shape.parquet' (FORMAT parquet);",
+    );
+    let names = columns(&directory, "shape.parquet");
+    let query = schedule_query("shapes", &names, "shape.parquet").unwrap();
+    assert_eq!(
+        duckdb(
+            &directory,
+            &format!("SELECT shape_dist_traveled FROM ({query}) ORDER BY shape_pt_sequence;")
+        ),
+        "0.0\n12.3\n-1.0"
+    );
+    let legacy = names
+        .into_iter()
+        .filter(|n| n != "shape_dist_traveled")
+        .collect::<Vec<_>>();
+    let query = schedule_query("shapes", &legacy, "shape.parquet").unwrap();
+    assert_eq!(
+        duckdb(
+            &directory,
+            &format!("SELECT DISTINCT shape_dist_traveled FROM ({query});")
+        ),
+        "-1.0"
     );
     fs::remove_dir_all(directory).unwrap();
 }

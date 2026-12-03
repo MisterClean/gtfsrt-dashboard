@@ -99,11 +99,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         let col = index(&headers);
         for row in rows {
             let row = row?;
-            builder.add_shape_point(
+            builder.add_shape_point_with_distance(
                 &row[col["shape_id"]],
                 row[col["shape_pt_sequence"]].parse().unwrap_or(0),
                 row[col["shape_pt_lat"]].parse().unwrap_or(f64::NAN),
                 row[col["shape_pt_lon"]].parse().unwrap_or(f64::NAN),
+                col.get("shape_dist_traveled")
+                    .and_then(|i| row.get(*i))
+                    .and_then(|v| v.parse().ok()),
             );
         }
     }

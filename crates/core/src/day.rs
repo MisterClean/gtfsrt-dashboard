@@ -8,7 +8,7 @@ use crate::rt::{Descriptor, Fix, NO_START_DATE, RtBuffer};
 use crate::schedule::{Pattern, Schedule, Trip};
 use crate::time::{Clock, SERVICE_HOURS, ServiceDate, service_hour};
 use crate::trace::{
-    Crossing, Interval, IntervalCounts, ServiceTrace, TracePoint, TraceRules,
+    Crossing, Interval, IntervalCounts, PassengerSpan, ServiceTrace, TracePoint, TraceRules,
     match_fixes_with_passenger_span, service_trace,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -480,10 +480,13 @@ fn process_run(
         .map(|f| (i64::from(f.time), f.lat, f.lon))
         .collect();
     let expected = |t: i64| expected_position(pattern, departures, t - origin);
-    let passenger_span = [
-        pattern.stop_s[bounds.first_stop],
-        pattern.stop_s[bounds.last_stop],
-    ];
+    let passenger_span = PassengerSpan {
+        stop_s: [
+            pattern.stop_s[bounds.first_stop],
+            pattern.stop_s[bounds.last_stop],
+        ],
+        edge_s: [bounds.start_s, bounds.end_s],
+    };
     let trace =
         match_fixes_with_passenger_span(line, &fixes, &rules, Some(passenger_span), expected);
     quality.off_route += u64::from(trace.off_route);

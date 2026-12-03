@@ -4,7 +4,7 @@
 //! forward with the vehicle, which keeps the match on the correct pass of a loop
 //! or out-and-back shape. Progress then only ever goes forward.
 
-use crate::geo::{Polyline, Projection, chord_m};
+use crate::geo::{Polyline, Projection, chord_m, distance};
 
 /// The rules applied before an interval counts toward speed. The tags match the
 /// thresholds documented in the CTA scorecard and `docs/metrics.md`.
@@ -68,6 +68,16 @@ pub struct Trace {
 const EARLIER_PASS_SLACK_M: f32 = 25.0;
 /// Two traces progressing within this distance are equally good explanations.
 const PROGRESS_TIE_M: f32 = 50.0;
+/// Maximum apparent advance of an isolated GPS excursion across a terminal edge.
+const MAX_TERMINAL_EXCURSION_M: f32 = 60.0;
+/// The following report must return to the same staging position.
+const TERMINAL_RETURN_M: f32 = 15.0;
+
+#[derive(Clone, Copy)]
+pub(crate) struct PassengerSpan {
+    pub stop_s: [f32; 2],
+    pub edge_s: [f32; 2],
+}
 
 /// Fixes must already be sorted by time and unique per time.
 ///
@@ -91,7 +101,7 @@ pub(crate) fn match_fixes_with_passenger_span(
     line: &Polyline,
     fixes: &[(i64, f32, f32)],
     rules: &TraceRules,
-    passenger_span: Option<[f32; 2]>,
+    passenger_span: Option<PassengerSpan>,
     expected_s: impl Fn(i64) -> Option<f32>,
 ) -> Trace {
     for (index, &(t, lat, lon)) in fixes.iter().enumerate() {
@@ -153,7 +163,7 @@ fn follow_from(
     fixes: &[(i64, f32, f32)],
     start: Projection,
     rules: &TraceRules,
-    passenger_span: Option<[f32; 2]>,
+    passenger_span: Option<PassengerSpan>,
 ) -> Trace {
     let mut trace = Trace::default();
     let &(t0, lat0, lon0) = &fixes[0];
@@ -164,7 +174,7 @@ fn follow_from(
         lon: lon0,
     });
     let mut previous = (t0, start.s);
-    for &(t, lat, lon) in &fixes[1..] {
+    for (index, &(t, lat, lon)) in fixes.iter().enumerate().skip(1) {
         // A frozen GPS unit can repeat an old fix. Time must also move forward.
         if t < previous.0 {
             continue;
@@ -176,7 +186,9 @@ fn follow_from(
             None => Some(line.length()),
             // Demand progress through the run before using this exception on
             // a short loop whose origin may also be near its final stop.
-            Some([first, last]) if previous.1 >= f32::midpoint(first, last) => Some(last),
+            Some(span) if previous.1 >= f32::midpoint(span.stop_s[0], span.stop_s[1]) => {
+                Some(span.stop_s[1])
+            }
             Some(_) => None,
         };
         let found = line
@@ -192,6 +204,15 @@ fn follow_from(
             trace.off_route += 1;
             continue;
         };
+        if let Some(span) = passenger_span
+            && let Some(&next) = fixes.get(index + 1)
+            && fixes[index - 1].0 == previous.0
+            && let Some(last) = trace.points.last()
+            && is_terminal_excursion(line, last, (t, found.s), next, span, rules)
+        {
+            trace.backward += 1;
+            continue;
+        }
         if found.s < previous.1 - 30.0 {
             trace.backward += 1;
         }
@@ -200,6 +221,41 @@ fn follow_from(
         previous = (t, s);
     }
     trace
+}
+
+fn is_terminal_excursion(
+    line: &Polyline,
+    last: &TracePoint,
+    (time, projected): (i64, f32),
+    (next_time, next_lat, next_lon): (i64, f32, f32),
+    span: PassengerSpan,
+    rules: &TraceRules,
+) -> bool {
+    if projected - last.s > MAX_TERMINAL_EXCURSION_M
+        || (next_time - last.t) as f32 > rules.max_gap_s
+    {
+        return false;
+    }
+    let Some(edge) = span
+        .edge_s
+        .into_iter()
+        .find(|&edge| last.s < edge && projected >= edge)
+    else {
+        return false;
+    };
+    let previous = line.frame.to_xy(f64::from(last.lat), f64::from(last.lon));
+    let next = line.frame.to_xy(f64::from(next_lat), f64::from(next_lon));
+    if distance(previous, next) > TERMINAL_RETURN_M {
+        return false;
+    }
+    let before = line.nearest_in_window(next, last.s - TERMINAL_RETURN_M, edge);
+    let reach = rules.max_speed_mps * (next_time - time) as f32 + 200.0;
+    let ahead = line.nearest_in_window(next, edge, projected + reach);
+    // A genuine terminal loop can return the vehicle near the previous fix.
+    // Keep the crossing if the next report also fits the line beyond the edge.
+    before.is_some_and(|before| {
+        before.s < edge && ahead.is_none_or(|ahead| ahead.offset > before.offset + 5.0)
+    })
 }
 
 /// One interval supported by two GPS fixes, possibly clipped at a service boundary.
@@ -599,7 +655,10 @@ mod tests {
                 &line,
                 &fixes,
                 &rules(),
-                Some([0.0, final_stop]),
+                Some(PassengerSpan {
+                    stop_s: [0.0, final_stop],
+                    edge_s: [25.0, final_stop - 25.0],
+                }),
                 |_| None,
             );
             let end = final_stop - 25.0;
@@ -644,7 +703,10 @@ mod tests {
                 &line,
                 &fixes,
                 &rules(),
-                Some([0.0, final_stop]),
+                Some(PassengerSpan {
+                    stop_s: [0.0, final_stop],
+                    edge_s: [25.0, final_stop - 25.0],
+                }),
                 |_| Some(if stationary_x == 0.0 { 0.0 } else { final_stop }),
             );
             let service = service_trace(

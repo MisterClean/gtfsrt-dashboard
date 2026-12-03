@@ -68,17 +68,24 @@ const SPIKE_MAX_ROAD_TURN_DEG: f64 = 45.0;
 /// direction beyond it. That last test is what keeps real corners and U-turns, where
 /// the road comes out heading somewhere else.
 pub fn remove_spikes(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let mut kept: Vec<(f64, f64)> = points.to_vec();
+    remove_spikes_by(points, |point| point)
+}
+
+pub(crate) fn remove_spikes_by<T: Copy>(
+    points: &[T],
+    location: impl Fn(T) -> (f64, f64),
+) -> Vec<T> {
+    let mut kept = points.to_vec();
     loop {
         let mut removed = false;
         let mut index = 2;
         while index + 2 < kept.len() {
             if is_spike(
-                kept[index - 2],
-                kept[index - 1],
-                kept[index],
-                kept[index + 1],
-                kept[index + 2],
+                location(kept[index - 2]),
+                location(kept[index - 1]),
+                location(kept[index]),
+                location(kept[index + 1]),
+                location(kept[index + 2]),
             ) {
                 kept.remove(index);
                 removed = true;
@@ -389,22 +396,70 @@ pub fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
 /// passes handles loops and out-and-back shapes that defeat a greedy search.
 /// Near-ties go to the earlier pass.
 pub fn assign_stop_positions(line: &Polyline, stops: &[[f32; 2]]) -> Vec<f32> {
+    assign_stop_positions_with_hints(line, stops, &[])
+}
+
+pub(crate) fn assign_stop_positions_with_hints(
+    line: &Polyline,
+    stops: &[[f32; 2]],
+    hints: &[f32],
+) -> Vec<f32> {
     const MAX_OFFSET: f32 = 120.0;
+    const HINT_OFFSET_M: f32 = 40.0;
+    const NEARBY_SLACK_M: f32 = 15.0;
+    const HINT_ERROR_M: f32 = 40.0;
+    const PASS_SEPARATION_M: f32 = 25.0;
+
     if stops.is_empty() {
         return Vec::new();
     }
-    let candidates: Vec<Vec<Projection>> = stops
+    let candidates: Vec<_> = stops
         .iter()
-        .map(|stop| line.candidates(*stop, MAX_OFFSET))
+        .map(|&stop| line.candidates(stop, MAX_OFFSET))
         .collect();
+    if hints.len() == stops.len() {
+        let mut any_hint = false;
+        let mut nearby = Vec::with_capacity(stops.len());
+        for ((&point, options), &expected) in stops.iter().zip(&candidates).zip(hints) {
+            let closest = options
+                .iter()
+                .map(|p| p.offset)
+                .fold(f32::INFINITY, f32::min);
+            let limit = (closest + NEARBY_SLACK_M).min(HINT_OFFSET_M).max(closest);
+            let mut passes = line.candidates(point, limit);
+            if closest <= HINT_OFFSET_M
+                && expected.is_finite()
+                && distance(point, line.point_at(expected)) <= HINT_OFFSET_M
+                && passes.len() > 1
+            {
+                let error = |p: &Projection| (p.s - expected).abs();
+                passes.sort_unstable_by(|a, b| error(a).total_cmp(&error(b)));
+                if error(&passes[0]) <= HINT_ERROR_M
+                    && error(&passes[1]) - error(&passes[0]) >= PASS_SEPARATION_M
+                {
+                    passes.truncate(1);
+                    any_hint = true;
+                } else {
+                    passes.sort_unstable_by(|a, b| a.s.total_cmp(&b.s));
+                }
+            }
+            nearby.push(passes);
+        }
+        if any_hint && let Some(positions) = solve_stop_positions(&nearby, true) {
+            return positions;
+        }
+    }
+    solve_stop_positions(&candidates, false).unwrap_or_default()
+}
 
+fn solve_stop_positions(candidates: &[Vec<Projection>], require_order: bool) -> Option<Vec<f32>> {
     // best[i][j] = lowest total cost ending with stop i on candidate j.
-    let mut best: Vec<Vec<f32>> = Vec::with_capacity(stops.len());
-    let mut from: Vec<Vec<usize>> = Vec::with_capacity(stops.len());
+    let mut best: Vec<Vec<f32>> = Vec::with_capacity(candidates.len());
+    let mut from: Vec<Vec<usize>> = Vec::with_capacity(candidates.len());
     let cost = |c: &Projection| c.offset + LATER_PASS_COST * c.s;
     best.push(candidates[0].iter().map(cost).collect());
     from.push(vec![0; candidates[0].len()]);
-    for i in 1..stops.len() {
+    for i in 1..candidates.len() {
         let mut row = Vec::with_capacity(candidates[i].len());
         let mut back = Vec::with_capacity(candidates[i].len());
         for candidate in &candidates[i] {
@@ -414,6 +469,8 @@ pub fn assign_stop_positions(line: &Polyline, stops: &[[f32; 2]]) -> Vec<f32> {
                 // Allow a small overlap: consecutive stops can project to one point.
                 let penalty = if previous.s <= candidate.s + 5.0 {
                     0.0
+                } else if require_order {
+                    continue;
                 } else {
                     1e6
                 };
@@ -430,13 +487,15 @@ pub fn assign_stop_positions(line: &Polyline, stops: &[[f32; 2]]) -> Vec<f32> {
         from.push(back);
     }
 
-    let mut positions = vec![0.0_f32; stops.len()];
-    let mut index = best[stops.len() - 1]
+    let mut positions = vec![0.0_f32; candidates.len()];
+    let mut index = best
+        .last()?
         .iter()
         .enumerate()
+        .filter(|(_, cost)| cost.is_finite())
         .min_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(i, _)| i);
-    for i in (0..stops.len()).rev() {
+        .map(|(i, _)| i)?;
+    for i in (0..candidates.len()).rev() {
         positions[i] = candidates[i].get(index).map_or(0.0, |c| c.s);
         index = from[i].get(index).copied().unwrap_or(0);
     }
@@ -444,7 +503,7 @@ pub fn assign_stop_positions(line: &Polyline, stops: &[[f32; 2]]) -> Vec<f32> {
     for i in 1..positions.len() {
         positions[i] = positions[i].max(positions[i - 1]);
     }
-    positions
+    Some(positions)
 }
 
 #[cfg(test)]
