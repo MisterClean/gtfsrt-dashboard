@@ -1,0 +1,126 @@
+/* Tokens follow DESIGN.md. Theme colors are set per frame by comp.js so the
+   frame can move between the light and dark themes smoothly. */
+@font-face {
+  font-family: "Big Shoulders Display";
+  src: url("../../public/fonts/big-shoulders-display-800.woff2") format("woff2");
+  font-weight: 800;
+  font-display: block;
+}
+
+:root {
+  --paper: #fbfaf7;
+  --surface: #f2f0ea;
+  --surface-2: #e8e6de;
+  --ink: #242b28;
+  --muted: #5d5f56;
+  --faint: #6f7068;
+  --rule: #dcded5;
+  --rule-strong: #bfc4b8;
+  --copper: #ac4d2b;
+  --on-copper: #fff;
+  --orange: #c8541a;
+  --display: "Big Shoulders Display", "Arial Narrow", sans-serif;
+  --sans: Inter, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; background: #000; }
+
+#stage {
+  position: relative;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-feature-settings: "tnum" 1, "cv11" 1;
+  -webkit-font-smoothing: antialiased;
+}
+
+#net { position: absolute; inset: 0; }
+
+/* Top bar, as in the app: brand mark, then the report rail laid out as a row. */
+header {
+  position: absolute; left: 0; right: 0; top: 0; height: 112px;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 96px;
+}
+.brand { font-family: var(--display); font-weight: 800; font-size: 38px; letter-spacing: 0.01em; text-transform: uppercase; line-height: 1; }
+.chapters { position: relative; display: flex; gap: 6px; font-size: 19px; color: var(--muted); }
+.chapters span { position: relative; z-index: 1; padding: 9px 14px 9px 30px; border-radius: 5px; white-space: nowrap; }
+.chapters span::before {
+  content: ""; position: absolute; left: 13px; top: 50%; width: 8px; height: 8px; margin-top: -4px;
+  border-radius: 2px; background: var(--rule-strong);
+}
+.chapters span.on { color: var(--ink); font-weight: 650; }
+.chapters span.on::before { background: var(--copper); }
+.chapters .pill { position: absolute; z-index: 0; top: 0; bottom: 0; border-radius: 5px; background: var(--surface); }
+
+.rule { position: absolute; left: 0; right: 0; height: 1px; background: var(--rule); transform-origin: 0 50%; }
+#rule-top { top: 112px; }
+#rule-bottom { top: 1000px; }
+#progress { position: absolute; left: 0; top: 111px; height: 3px; background: var(--copper); }
+
+footer {
+  position: absolute; left: 96px; right: 96px; top: 1000px; height: 80px;
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 18px; color: var(--muted);
+}
+footer .url { color: var(--ink); font-weight: 600; }
+#scope { position: relative; height: 24px; flex: 1; }
+#scope span { position: absolute; left: 0; top: 0; white-space: nowrap; }
+
+/* Footage panel: flat, with a hairline frame. */
+#panel {
+  position: absolute; left: 664px; top: 152px; width: 1160px; height: 808px;
+  border-radius: 6px; overflow: hidden;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--rule-strong);
+}
+.shot { position: absolute; inset: 0; overflow: hidden; display: none; }
+.shot img { position: absolute; left: 0; top: 0; transform-origin: 0 0; image-rendering: auto; will-change: transform; }
+.edge { position: absolute; left: 0; right: 0; height: 3px; background: var(--copper); display: none; z-index: 5; }
+
+#pointer { position: absolute; left: 0; top: 0; width: 30px; height: 40px; z-index: 20; display: none; transform-origin: 0 0; }
+#ripple {
+  position: absolute; z-index: 19; width: 64px; height: 64px; margin: -32px 0 0 -32px; border-radius: 50%;
+  border: 3px solid var(--copper); display: none;
+}
+
+/* Captions: kicker, display headline, body, ruled figures. */
+.cap { position: absolute; left: 96px; top: 168px; width: 512px; display: none; }
+.cap.wide { width: 860px; }
+.kicker { display: flex; align-items: center; gap: 14px; font-size: 22px; font-weight: 650; color: var(--copper); height: 30px; }
+.kicker i { display: block; width: 28px; height: 3px; background: var(--copper); transform-origin: 0 50%; }
+.kicker b { font-weight: 650; }
+.hl { margin-top: 18px; font-family: var(--display); font-weight: 800; text-transform: uppercase; line-height: 0.93; letter-spacing: 0.004em; text-wrap: nowrap; }
+.hl .ln { display: block; overflow: hidden; padding: 0.02em 0 0.04em; margin-bottom: -0.04em; }
+.hl .ln span { display: inline-block; will-change: transform; }
+.body { margin-top: 26px; font-size: 26px; line-height: 1.42; color: var(--muted); max-width: 30ch; }
+.cap.wide .body { max-width: 34ch; font-size: 29px; }
+.body.lead { color: var(--ink); }
+
+.figs { margin-top: 30px; }
+.fig { position: relative; padding: 16px 0 16px; }
+.fig .r { position: absolute; left: 0; right: 0; top: 0; height: 1px; background: var(--rule); transform-origin: 0 50%; }
+.fig .v { font-size: 60px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.08; white-space: nowrap; }
+.fig .v small { font-size: 26px; font-weight: 500; color: var(--muted); letter-spacing: 0; margin-left: 8px; }
+.fig .l { font-size: 21px; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+.fig.disp .v { font-family: var(--display); font-weight: 800; font-size: 84px; letter-spacing: 0.004em; line-height: 0.95; }
+
+.legend { margin-top: 28px; display: flex; gap: 14px; align-items: center; font-size: 17px; color: var(--muted); flex-wrap: wrap; row-gap: 10px; }
+.legend .sw { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.legend .sw i { width: 18px; height: 18px; border-radius: 2px; display: inline-block; }
+.legend .unit { font-weight: 600; color: var(--ink); }
+.legend .line { width: 34px; height: 3px; display: inline-block; border-radius: 1px; }
+
+.cta {
+  margin-top: 40px; display: inline-flex; align-items: center; gap: 16px; height: 76px; padding: 0 30px;
+  border-radius: 6px; background: var(--copper); color: var(--on-copper);
+  font-size: 34px; font-weight: 650; letter-spacing: -0.01em;
+}
+.cta svg { width: 26px; height: 26px; }
+
+#netlegend { position: absolute; display: none; font-size: 17px; color: var(--muted); }
+#netlegend .hour { font-family: var(--display); font-weight: 800; font-size: 54px; color: var(--ink); line-height: 1; margin-bottom: 8px; }

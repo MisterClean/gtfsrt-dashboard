@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>CTA arrives in Transit Almanac</title>
+  <link rel="stylesheet" href="comp.css">
+</head>
+<body>
+  <div id="stage">
+    <canvas id="net" width="1920" height="1080"></canvas>
+    <div id="netlegend"></div>
+    <div id="panel"><div class="edge" id="panel-edge"></div></div>
+    <header>
+      <div class="brand">Transit Almanac</div>
+      <nav class="chapters" id="chapters"><div class="pill" id="pill"></div></nav>
+    </header>
+    <div class="rule" id="rule-top"></div>
+    <div class="rule" id="rule-bottom"></div>
+    <div id="progress"></div>
+    <div id="captions"></div>
+    <footer><div id="scope"></div><div class="url">transitalmanac.app</div></footer>
+    <div id="ripple"></div>
+    <svg id="pointer" viewBox="0 0 30 40" aria-hidden="true">
+      <path d="M2 2 L2 30 L9.2 23.6 L14 34.4 L19 32.2 L14.4 21.6 L24 21.6 Z" fill="var(--ink)" stroke="var(--paper)" stroke-width="2" stroke-linejoin="round"/>
+    </svg>
+  </div>
+  <script type="module" src="comp.js"></script>
+</body>
+</html>
