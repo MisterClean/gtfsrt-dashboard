@@ -1,0 +1,12 @@
+{
+  "name": "agency-map",
+  "private": true,
+  "type": "module",
+  "description": "Static map of every transit agency Transit Almanac reads. Kept apart from the app's dependencies.",
+  "dependencies": {
+    "d3-geo": "^3.1.1",
+    "topojson-client": "^3.1.0",
+    "us-atlas": "^3.0.1",
+    "world-atlas": "^2.0.2"
+  }
+}

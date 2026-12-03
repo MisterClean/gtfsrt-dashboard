@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Transit Almanac agencies</title>
+<script type="importmap">
+{"imports": {
+  "d3-geo": "./node_modules/d3-geo/dist/d3-geo.mjs",
+  "d3-array": "./node_modules/d3-array/dist/d3-array.mjs",
+  "internmap": "./node_modules/internmap/src/index.js",
+  "topojson-client": "./node_modules/topojson-client/src/index.js"
+}}
+</script>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="map.css">
+</head>
+<body>
+<div id="plate">
+  <header>
+    <div class="kicker">Transit Almanac</div>
+    <h1 id="headline"></h1>
+    <p class="dek" id="dek"></p>
+    <dl class="figs" id="figs"></dl>
+  </header>
+  <canvas id="ground"></canvas>
+  <svg id="ink" xmlns="http://www.w3.org/2000/svg"></svg>
+  <ul class="legend" id="legend"></ul>
+  <footer>
+    <p class="note" id="note"></p>
+    <div class="cta"><span>Open the almanac</span><b>transitalmanac.app</b></div>
+  </footer>
+</div>
+<script type="module" src="map.js"></script>
+</body>
+</html>

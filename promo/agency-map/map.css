@@ -1,0 +1,58 @@
+@font-face {
+  font-family: "Big Shoulders Display";
+  src: url("../../public/fonts/big-shoulders-display-800.woff2") format("woff2");
+  font-weight: 800;
+}
+
+:root {
+  --paper: #fbfaf7; --surface: #f2f0ea; --surface-2: #e8e6de;
+  --ink: #242b28; --muted: #5d5f56; --faint: #6f7068;
+  --rule: #dcded5; --rule-strong: #bfc4b8; --copper: #ac4d2b;
+  --display: "Big Shoulders Display", "Arial Narrow", sans-serif;
+  --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: var(--paper); }
+body { font-family: var(--sans); color: var(--ink); -webkit-font-smoothing: antialiased; }
+
+#plate { position: relative; width: 2560px; height: 1440px; overflow: hidden; background: var(--paper); }
+#ground, #ink { position: absolute; left: 0; top: 0; width: 2560px; height: 1440px; }
+
+header { position: absolute; left: 64px; top: 56px; right: 64px; }
+.kicker { font-family: var(--display); font-weight: 800; font-size: 30px; letter-spacing: 0.01em; text-transform: uppercase; line-height: 1; }
+h1 { margin-top: 22px; font-family: var(--display); font-weight: 800; font-size: 78px; line-height: 0.95; letter-spacing: 0.004em; text-transform: uppercase; max-width: 1400px; }
+.dek { margin-top: 16px; font-size: 21px; line-height: 1.45; color: var(--muted); max-width: 1300px; }
+.dek span { display: block; }
+
+.figs { position: absolute; right: 0; top: 0; display: grid; grid-template-columns: repeat(4, 150px); column-gap: 22px; }
+.figs div { border-top: 1px solid var(--rule-strong); padding-top: 12px; }
+.figs dt { font-size: 15px; font-weight: 600; color: var(--muted); }
+.figs dd { font-size: 50px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.1; margin-top: 2px; }
+
+footer { position: absolute; left: 64px; right: 64px; bottom: 44px; display: grid; grid-template-columns: 1fr auto; column-gap: 56px; align-items: end; border-top: 1px solid var(--rule); padding-top: 20px; }
+.legend { position: absolute; left: 64px; top: 1016px; width: 400px; list-style: none; display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--rule-strong); padding-top: 14px; }
+.legend li.head { font-size: 15px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
+.legend li { display: flex; align-items: center; gap: 11px; font-size: 16px; font-weight: 600; white-space: nowrap; }
+.legend li span { color: var(--muted); font-weight: 400; }
+.legend svg { flex: none; }
+.note { font-size: 15px; line-height: 1.5; color: var(--muted); max-width: 1500px; }
+.cta { text-align: right; }
+.cta span { display: block; font-size: 15px; font-weight: 600; color: var(--muted); }
+.cta b { display: block; margin-top: 4px; font-family: var(--display); font-weight: 800; font-size: 40px; letter-spacing: 0.01em; text-transform: uppercase; color: var(--copper); line-height: 1; }
+
+#ink text { font-family: var(--sans); }
+#ink .name { font-size: 15px; font-weight: 650; fill: var(--ink); letter-spacing: -0.005em; }
+#ink .place { font-size: 13px; font-weight: 400; fill: var(--muted); }
+#ink .halo { stroke: var(--paper); stroke-width: 4px; stroke-linejoin: round; paint-order: stroke; }
+#ink .frame { fill: none; stroke: var(--rule-strong); stroke-width: 1px; }
+#ink .title { font-family: var(--display); font-weight: 800; font-size: 24px; letter-spacing: 0.01em; text-transform: uppercase; fill: var(--ink); }
+#ink .sub { font-size: 13px; fill: var(--muted); }
+#ink .box { fill: none; stroke: var(--muted); stroke-width: 1px; }
+#ink .boxlabel { font-size: 13px; font-weight: 600; fill: var(--muted); }
+#ink .water { font-size: 13px; font-style: italic; fill: #6f8791; letter-spacing: 0.02em; }
+#ink .state { font-size: 11px; font-weight: 600; fill: var(--faint); opacity: 0.75; letter-spacing: 0.14em; }
+#ink .leader { fill: none; stroke: var(--faint); stroke-width: 1px; }
+#ink .tether { fill: none; stroke: var(--ink); stroke-width: 1px; }
+#ink .scale line { stroke: var(--muted); stroke-width: 1px; }
+#ink .scale text { font-size: 12px; fill: var(--muted); }
