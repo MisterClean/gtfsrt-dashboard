@@ -66,7 +66,7 @@ test('commits distinguish absent positions from denied requests and reject an un
   const reader = source.open(feed, new AbortController().signal);
   await assert.rejects(reader.position(date), /HTTP 403/);
   respond = () => Response.json({...manifest, files: [{...file, path: 'https://untrusted.example/data.parquet'}]});
-  await assert.rejects(reader.position(date), /invalid position object/);
+  await assert.rejects(reader.position(date), /invalid vehicle_positions object/);
   respond = () => new Response(null, {status: 404});
   assert.equal(await reader.position(date), null);
   respond = () => Response.json({...manifest, files: []});
@@ -85,6 +85,10 @@ test('public downloads use one commit per day and omit browser credentials', asy
   const scheduledFeed = {...feed, schedule_url: 'https://agency.example/schedule.zip'};
   const tripPartition = `trip_updates/date=${date}/base64url=${trips.base64url}/data.parquet`;
   const tripKey = `generations/${generation}/${tripPartition}`;
+  const additional = ['trip_modifications', 'shapes'].map(table => {
+    const partition = `${table}/date=${date}/base64url=${trips.base64url}/data.parquet`;
+    return {...file, table, path: `compat/v1/generations/${generation}/${partition}`, canonical_key: `compat/v1/${partition}`};
+  });
   let commitReads = 0;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (url.endsWith('archive-sources.json')) {
@@ -97,12 +101,14 @@ test('public downloads use one commit per day and omit browser credentials', asy
     return Response.json({...manifest, files: [
       file,
       {...file, table: 'trip_updates', path: `compat/v1/${tripKey}`, canonical_key: `compat/v1/${tripPartition}`, rows: 12},
+      ...additional,
     ]});
   });
   assert.deepEqual(await archive.catalog(), [scheduledFeed, trips]);
   const files = await archive.files([scheduledFeed, trips], date);
   assert.equal(commitReads, 1);
   assert.equal(files[1].rows, 12);
+  assert.deepEqual(files.slice(2).map(f => [f.table, f.feedKey]), additional.map(f => [f.table, trips.base64url]));
   assert.equal(files[1].url, home + `archives/${ALMANAC_ARCHIVE_ID}/compat/v1/` + tripKey);
   const sources = await loadArchives(home);
   const source = sources.get(ALMANAC_ARCHIVE_ID);

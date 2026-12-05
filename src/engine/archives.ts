@@ -244,11 +244,11 @@ function commitReader(object: ResolveObject, date: string, signal?: AbortSignal)
   };
 }
 
-async function committedFile(object: ResolveObject, feed: Feed, date: string, read: ReturnType<typeof commitReader>) {
+async function committedFile(object: ResolveObject, feed: Feed, date: string, read: ReturnType<typeof commitReader>, table = feed.feed_type) {
   const agency = feed.agency_id;
   if (typeof agency !== 'string' || !SOURCE_ID.test(agency)) throw new Error('Invalid agency ID in the committed archive.');
   if (!isIsoDate(date) || !isFeed(feed)) throw new Error('Invalid date or feed in the committed archive.');
-  const partition = realtimePath(feed.feed_type, date, feed.base64url);
+  const partition = realtimePath(table, date, feed.base64url);
   const label = `Archive commit for ${agency} on ${date}`;
   const manifest = await read(agency, label);
   if (manifest === undefined) return null;
@@ -261,9 +261,9 @@ async function committedFile(object: ResolveObject, feed: Feed, date: string, re
   if (!files.length) return null;
   const [file] = files;
   const path = `generations/${manifest.generation}/${partition}`;
-  if (files.length !== 1 || file.table !== feed.feed_type || file.date !== date || file.path !== `compat/v1/${path}` ||
+  if (files.length !== 1 || file.table !== table || file.date !== date || file.path !== `compat/v1/${path}` ||
       typeof file.sha256 !== 'string' || !SHA256.test(file.sha256) || typeof file.bytes !== 'number') {
-    throw new Error(`${label} has an invalid position object.`);
+    throw new Error(`${label} has an invalid ${table} object.`);
   }
   const rows = typeof file.rows === 'number' && Number.isSafeInteger(file.rows) && file.rows >= 0 ? file.rows : undefined;
   return {...object(path), bytes: enforceObjectSize(file.bytes, label), sha256: file.sha256, firstPartition: date === feed.date_min,
@@ -283,9 +283,12 @@ export function almanacArchive(baseUrl: string, mirror = false) {
     scheduleCatalogUrl: object('schedules.json').url,
     files: (feeds: Feed[], date: string, signal?: AbortSignal) => {
       const read = commitReader(object, date, signal);
-      return Promise.all(feeds.map(async feed => {
-        const file = await committedFile(object, feed, date, read);
-        return file && {...file, table: feed.feed_type, feedKey: feed.base64url};
+      return Promise.all(feeds.flatMap(feed => {
+        const tables = feed.feed_type === 'trip_updates' ? ['trip_updates', 'trip_modifications', 'shapes'] : [feed.feed_type];
+        return tables.map(async table => {
+          const file = await committedFile(object, feed, date, read, table);
+          return file && {...file, table, feedKey: feed.base64url};
+        });
       }));
     },
   };
