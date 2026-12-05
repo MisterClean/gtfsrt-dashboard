@@ -9,7 +9,7 @@
 <figure>
   <figcaption>
     <h2>Vehicles reporting by hour</h2>
-    <p>{sample.name} · {dateLabel(sample.date, {month: 'short', day: 'numeric', year: 'numeric'})}</p>
+    <p>Sample · {sample.name} · {dateLabel(sample.date, {month: 'short', day: 'numeric', year: 'numeric'})}</p>
   </figcaption>
   <svg viewBox="0 0 390 129" role="img" aria-labelledby="hourly-title hourly-desc">
     <title id="hourly-title">Distinct vehicles per UTC hour</title>
@@ -27,7 +27,7 @@
       <text x={30 + hour * 15.15} y="123" text-anchor="middle">{String(hour).padStart(2, '0')}</text>
     {/each}
   </svg>
-  <div class="figure-foot"><span>Hour of day (UTC)</span><a href="#direct-access" onclick={showQuery}>View DuckDB query</a></div>
+  <div class="figure-foot"><span>Hour of day (UTC)</span><a href="#direct-access" onclick={showQuery}>View sample query</a></div>
 </figure>
 
 <style>
