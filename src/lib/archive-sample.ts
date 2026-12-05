@@ -4,6 +4,8 @@ export const fileLabels = {
   vehicle_positions: 'Vehicle positions',
   trip_updates: 'Trip updates',
   service_alerts: 'Service alerts',
+  trip_modifications: 'Trip modifications',
+  shapes: 'Realtime shapes',
 } as const;
 
 export interface ArchiveExample {
