@@ -380,9 +380,21 @@ Numbered circles (20px, ink fill, paper border, 11px tabular numerals) at the mi
 
 The network's own speed curve is the slider: an ink line (2.5px) on a tight y-axis, because a wider axis would flatten the rush hour. Peak bands sit behind it, and an orange cursor and dot mark the hour. Drag along the line, or use arrow keys, through a transparent native range input laid over the plot; focus rings the whole track. Play steps an hour every 650ms. Above the plot sit the Play button, the hour readout, and the speed for that hour. It appears on Overview and on the map's hour-by-hour period, and hour labels thin out below 460px.
 
+### Replay
+
+The day in motion: every observed trip on the map at one moment, with the time control beneath and figures for that moment beside it.
+
+- **Vehicles:** a WebGL layer above the route lines and below the labels. Each vehicle is a dot with a page-colored outline, 5.5px at city zoom growing to 14px on the street. A hollow ring in `faint` means no positions were reported on that stretch, so its place is estimated.
+- **Trails:** behind each vehicle, covering 3.5 times the playback rate in seconds of service (2 to 20 minutes). They thin and fade with age and take the color of each point they pass, so a trail that turns orange shows where the delay was picked up.
+- **Themes:** in dark, trails add light where they overlap and each vehicle carries a halo of its own color, so the network reads as moving lights. In light, the halo is faint and trails blend normally. Route lines sit at 70% opacity in dark so vehicles stay the brightest thing on the map.
+- **Color by:** Schedule (purple, blue, orange and `faint`, the shared status colors), Speed (the speed map's classes and legend) or Route (published colors, with the network drawn faintly in the same colors).
+- **Following a trip:** other vehicles fade to 22%. The trip's line is ink over a paper casing, and its stops fill with their status color once passed. A `gray-series` ring marks where the schedule had the vehicle, and a translucent band in the vehicle's status color runs along the route between the two. That band is the delay, drawn as distance. A ring pulses out from the vehicle while playing, and holds still under reduced motion. The camera follows; dragging the map lets go and a Follow button takes it back.
+- **Timeline:** vehicles in service each minute as stacked areas: late on the baseline where it is easiest to compare, then on time, early, and no reports. It uses the Time control's transparent range input, peak bands and orange cursor. The clock is in the display face. Rates are 10×, then one, three and ten minutes of service a second. While following, the trip's run is an ink bar under the axis.
+- **Motion:** opens playing 20 minutes before the minute with the most vehicles running late, unless the visitor prefers reduced motion or the link names a time. Space plays and pauses, the arrow keys step a minute (ten with Shift), and Escape lets go of a trip.
+
 ### String line and other canvas charts
 
-Observed trips are ink, scheduled trips are `rule-strong`, and bunched stretches are thick orange. Charts read tokens at draw time, carry a legend of keys and swatches, and report exact values through the shared ink tooltip.
+Observed trips are ink, scheduled trips are `rule-strong`, and bunched stretches are thick orange. Selecting a trip opens it in the replay at that moment. Charts read tokens at draw time, carry a legend of keys and swatches, and report exact values through the shared ink tooltip.
 
 ### Banners
 

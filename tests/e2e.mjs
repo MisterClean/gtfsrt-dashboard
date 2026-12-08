@@ -71,13 +71,30 @@ try {
   assert.ok(result.onTime.total > 1000, 'timepoint departures were measured');
   assert.ok(result.routes > 10, 'routes are reported');
 
-  for (const view of ['overview', 'map', 'hotspots', 'routes', 'reliability', 'stops', 'data']) {
+  for (const view of ['overview', 'map', 'replay', 'hotspots', 'routes', 'reliability', 'stops', 'data']) {
     await page.evaluate(next => window.__transit.go(next), view);
     await page.waitForTimeout(1500);
     const heading = await page.locator('main h1').first().textContent();
     assert.ok(heading?.trim(), `${view} has a heading`);
     assert.equal(await page.locator('main .banner.error').count(), 0, `${view} shows no error`);
   }
+  // The replay puts the day's observed trips on the map, and can follow one of them.
+  await page.evaluate(() => window.__transit.go('replay'));
+  await page.waitForFunction(() => window.__replay?.model?.tripCount > 0, null, {timeout: 60000});
+  const replay = await page.evaluate(() => {
+    const {model, playback, pick} = window.__replay;
+    playback.pause();
+    playback.seek(17 * 3600);
+    const running = model.running(playback.now);
+    pick(running[0]);
+    return {trips: model.tripCount, running: running.length};
+  });
+  assert.ok(replay.trips / result.observed > 0.8, `most observed trips can be replayed (${replay.trips})`);
+  assert.ok(replay.running > 10, 'vehicles are on the road at 5 PM');
+  await page.waitForTimeout(1000);
+  assert.ok(await page.locator('main h2').first().textContent(), 'following a trip shows its panel');
+  assert.equal(await page.locator('main .banner.error').count(), 0, 'replay shows no error');
+
   await page.evaluate(() => window.__transit.go('route', window.__transit.routes[0].id));
   await page.waitForTimeout(1500);
   assert.equal(await page.locator('main .banner.error').count(), 0, 'route detail shows no error');

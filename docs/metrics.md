@@ -234,6 +234,16 @@ A trip that passes a stop twice doesn't set its own scheduled headway.
 - **Reported:** The 10th, 50th and 90th percentiles of observed run time and the median scheduled time, on the main pattern in each direction, grouped by the hour the trip was scheduled to start.
 - **Known limit:** Percentiles are exact over the selected trips, but a small selection gives few trips per hour. Each hour's result carries its trip count.
 
+## Replay
+
+- **Positions:** Not raw reports. Each vehicle is placed at each stop at its measured stop pass, and moves along the pattern line at an even pace between passes. A stop mid-block therefore reads as slow movement across the link either side, and a vehicle never appears to run backward.
+- **Passes used:** The trip's stop passes in route order. A pass earlier in time or distance than the one before it is dropped. A trip needs two passes to appear.
+- **No positions reported:** A link between passes over 20 minutes long, or across a break in the match to the route, is drawn as a hollow marker. The vehicle's place along it is an estimate.
+- **Against the schedule:** Interpolated linearly between the deviations at the passes either side. Status uses the on-time window set on Reliability.
+- **Speed:** Distance along the route over the last 90 seconds of replay time.
+- **Where the schedule had it:** Interpolated between scheduled times at the passes. Before the first pass and after the last, it runs between the trip's first and last stops on the scheduled start and end times.
+- **Not available:** Days measured from GPS speeds alone have no stop passes, so they can't be replayed.
+
 ## Delay hotspots
 
 - **Reference speed:** For each street cell, pooled across routes in one direction, the 85th percentile of its hourly speeds. It needs at least three hours that meet the display threshold.
