@@ -250,7 +250,7 @@ void main() {
     color = v_color.rgb;
     alpha = shape * v_color.a * fall;
   } else {
-    // A dot with an outline in the page color.
+    // A dot with a contrasting outline.
     float line = 1.25 * u_ratio;
     float inside = clamp(outer - line - r + 0.5, 0.0, 1.0);
     color = mix(u_outline.rgb, v_color.rgb, inside);

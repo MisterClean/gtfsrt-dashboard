@@ -71,6 +71,19 @@
 
   const withAlpha = (color: Rgba, alpha: number): Rgba => [color[0], color[1], color[2], Math.round(Math.max(0, Math.min(1, alpha)) * color[3])];
 
+  function dotFill(color: Rgba, gap: boolean): Rgba {
+    if (palette.dark || gap) return color;
+    const [r, g, b, a] = color;
+    const [paperR, paperG, paperB] = palette.paper;
+    const paperMix = 0.16;
+    return [
+      Math.round(r + (paperR - r) * paperMix),
+      Math.round(g + (paperG - g) * paperMix),
+      Math.round(b + (paperB - b) * paperMix),
+      a,
+    ];
+  }
+
   /** Seconds of service time a trail covers. Faster playback draws longer streaks. */
   const trailSeconds = () => Math.max(120, Math.min(1200, playback.rate * 3.5));
 
@@ -142,8 +155,13 @@
     }
 
     heads = [];
-    // A halo makes each vehicle read as a light on the dark map, and as a soft spot of color on the light one.
-    for (const mark of marks) frame.point(mark.x, mark.y, size * (dark ? 4.2 : 3), GLOW, withAlpha(mark.color, (dark ? 0.55 : 0.2) * (mark.color[3] / 255)));
+    // A subtle halo helps each vehicle stand out from the map.
+    const glowAlpha = dark ? 0.275 : 0.1;
+    for (const mark of marks) {
+      const color = withAlpha(mark.color, glowAlpha * (mark.color[3] / 255));
+      frame.point(mark.x, mark.y, size * (dark ? 4.2 : 3), GLOW, color);
+    }
+    const dotSize = dark ? size : Math.max(size, 7);
     let focused: (typeof marks)[number] | undefined;
     for (const mark of marks) {
       heads.push(mark.trip, mark.x, mark.y);
@@ -152,13 +170,13 @@
         continue;
       }
       const grow = mark.trip === hovered ? 1.45 : 1;
-      frame.point(mark.x, mark.y, size * grow, mark.gap ? RING : DOT, mark.color);
+      frame.point(mark.x, mark.y, dotSize * grow, mark.gap ? RING : DOT, dotFill(mark.color, mark.gap));
     }
     if (ghost) frame.point(ghost.x, ghost.y, size * 1.7, RING, palette.scheduled);
     if (focused) {
       const pulse = playback.playing && !reduceMotion ? (performance.now() % 1600) / 1600 : 0.35;
       frame.point(focused.x, focused.y, size * (2.4 + 2.2 * pulse), RING, withAlpha(focused.color, 0.9 * (1 - pulse)));
-      frame.point(focused.x, focused.y, size * 1.9, focused.gap ? RING : DOT, withAlpha(focused.color, 1));
+      frame.point(focused.x, focused.y, size * 1.9, focused.gap ? RING : DOT, dotFill(focused.color, focused.gap));
     }
   }
 
@@ -329,7 +347,7 @@
     layer = new VehicleLayer('vehicles', [mercatorX(lon), mercatorY(lat)], {
       build,
       additive: () => palette.dark,
-      outline: () => palette.paper,
+      outline: () => palette.dark ? palette.paper : withAlpha(palette.ink, 0.62),
     });
     map.addLayer(layer);
     if (app.basemap) {

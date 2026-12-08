@@ -384,7 +384,7 @@ The network's own speed curve is the slider: an ink line (2.5px) on a tight y-ax
 
 The day in motion: every observed trip on the map at one moment, with the time control beneath and figures for that moment beside it.
 
-- **Vehicles:** a WebGL layer above the route lines and below the labels. Each vehicle is a dot with a page-colored outline, 5.5px at city zoom growing to 14px on the street. A hollow ring in `faint` means no positions were reported on that stretch, so its place is estimated.
+- **Vehicles:** a WebGL layer above the route lines and below the labels. Each vehicle is a colored dot with a contrasting outline. In light mode, the fills are brighter and the ink outline is translucent. Dots are at least 7px in light mode and 5.5px in dark mode, growing to 14px at street zoom. A hollow ring in `faint` means no positions were reported on that stretch, so its place is estimated.
 - **Trails:** behind each vehicle, covering 3.5 times the playback rate in seconds of service (2 to 20 minutes). They thin and fade with age and take the color of each point they pass, so a trail that turns orange shows where the delay was picked up.
 - **Themes:** in dark, trails add light where they overlap and each vehicle carries a halo of its own color, so the network reads as moving lights. In light, the halo is faint and trails blend normally. Route lines sit at 70% opacity in dark so vehicles stay the brightest thing on the map.
 - **Color by:** Schedule (purple, blue, orange and `faint`, the shared status colors), Speed (the speed map's classes and legend) or Route (published colors, with the network drawn faintly in the same colors).
