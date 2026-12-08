@@ -462,7 +462,7 @@
         <div class="section-head">
           <div>
             <h2><Term topic="passes">Every trip on one day</Term></h2>
-            <p class="note">Time runs across and the route runs down. Lines that converge are vehicles catching each other, and a line flattening out is a vehicle standing still.</p>
+            <p class="note">Time runs across and the route runs down. Lines that converge are vehicles catching each other, and a line flattening out is a vehicle standing still. Select a line to replay that trip on the map.</p>
           </div>
           <div class="tools">
             <label class="inline-field">
@@ -484,7 +484,13 @@
         </div>
         {#if line && line.trips.length}
           <div class="line-frame" class:dimmed={lineLoading}>
-            <StringLineChart data={line} units={app.units} from={activeWindow.from} to={activeWindow.to} />
+            <StringLineChart
+              data={line}
+              units={app.units}
+              from={activeWindow.from}
+              to={activeWindow.to}
+              onpick={(trip, time) => date && app.watchTrip(dateNumber(date), trip.trip_id, time)}
+            />
           </div>
         {:else if lineLoading}
           <p class="empty">Loading this day's trips…</p>
