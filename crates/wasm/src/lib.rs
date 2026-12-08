@@ -5,7 +5,9 @@
 //! Arrow's own offsets and bytes. Reports go back as JSON strings.
 #![cfg(target_arch = "wasm32")]
 
-use js_sys::{Float64Array, Object, Reflect, Uint8Array};
+use js_sys::{
+    Float32Array, Float64Array, Int32Array, Object, Reflect, Uint8Array, Uint16Array, Uint32Array,
+};
 use transit_core::cta::bus_trip_matches;
 use transit_core::cube::{
     self, CachedSchedule, Coverage, DayCube, DayStatus, METRIC_VERSION, StopEvent,
@@ -878,6 +880,37 @@ impl Engine {
             dir,
             date,
         ))
+    }
+
+    /// Every observed trip of one day for the replay: a JSON `meta` with trips,
+    /// patterns, stops and routes, and the stop passes as typed arrays, which are
+    /// too many for JSON on a large agency. Null when the day has no stop events here.
+    pub fn replay(&self, date: u32) -> Result<JsValue, JsError> {
+        let Some(replay) = report::replay(&self.library, date) else {
+            return Ok(JsValue::NULL);
+        };
+        let out = Object::new();
+        set(&out, "meta", &JsValue::from_str(&Self::json(&replay.meta)?))?;
+        let events = &replay.events;
+        set(
+            &out,
+            "offsets",
+            &Uint32Array::from(&events.offsets[..]).into(),
+        )?;
+        set(&out, "stop", &Uint16Array::from(&events.stop[..]).into())?;
+        set(
+            &out,
+            "observed",
+            &Int32Array::from(&events.observed[..]).into(),
+        )?;
+        set(
+            &out,
+            "scheduled",
+            &Int32Array::from(&events.scheduled[..]).into(),
+        )?;
+        set(&out, "s", &Float32Array::from(&events.s[..]).into())?;
+        set(&out, "gap", &Uint8Array::from(&events.gap[..]).into())?;
+        Ok(out.into())
     }
 
     pub fn stops(&mut self) -> Result<String, JsError> {

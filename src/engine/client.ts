@@ -1,7 +1,7 @@
 // The main thread's handle on the worker: every call returns a promise.
 import type {
   AnalyzeRequest, AnalyzeResult, ArchiveInfo, CachedDays, EngineEvent, Feed, FeedRef, HotspotReport, NetworkMap, Overview,
-  QualityReport, RouteDetail, RouteScore, Selection, StopsReport, StringLineResult,
+  QualityReport, ReplayResult, RouteDetail, RouteScore, Selection, StopsReport, StringLineResult,
 } from './types';
 import {EngineError, reviveError} from './errors';
 
@@ -75,6 +75,7 @@ class EngineClient {
   hotspots = () => this.call<HotspotReport>('hotspots');
   routeDetail = (route: string) => this.call<RouteDetail | null>('routeDetail', route);
   stringLine = (route: string, dir: number, date: number) => this.call<StringLineResult>('stringLine', route, dir, date);
+  replay = (date: number) => this.call<ReplayResult>('replay', date);
   stops = () => this.call<StopsReport>('stops');
   quality = () => this.call<QualityReport>('quality');
 }
