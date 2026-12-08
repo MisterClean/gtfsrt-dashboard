@@ -9,10 +9,12 @@
   import LoadProgress from './components/LoadProgress.svelte';
   import RunNotice from './components/RunNotice.svelte';
   import {BOOT_MESSAGE, bootWords} from './lib/startup';
+  import {engine} from './engine/client';
   import {app, feedLabel} from './lib/state.svelte';
   import {dateLabel, plural} from './lib/format';
   import Overview from './views/Overview.svelte';
   import MapView from './views/MapView.svelte';
+  import Replay from './views/Replay.svelte';
   import Routes from './views/Routes.svelte';
   import RouteDetailView from './views/RouteDetail.svelte';
   import Reliability from './views/Reliability.svelte';
@@ -23,7 +25,7 @@
   onMount(() => {
     app.start();
     // Automated browser tests read results here. Regular visits don't get the hook.
-    if (navigator.webdriver) (window as any).__transit = app;
+    if (navigator.webdriver) Object.assign(window, {__transit: app, __engine: engine});
   });
 
   const label = $derived(app.feed ? feedLabel(app.feed) : '');
@@ -105,6 +107,8 @@
       <Overview />
     {:else if app.view === 'map'}
       <MapView />
+    {:else if app.view === 'replay'}
+      <Replay />
     {:else if app.view === 'routes'}
       <Routes />
     {:else if app.view === 'route'}

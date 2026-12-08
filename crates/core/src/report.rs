@@ -1936,6 +1936,237 @@ pub fn string_line(
 }
 
 // ---------------------------------------------------------------------------
+// Replay
+// ---------------------------------------------------------------------------
+
+/// A link between two stop passes longer than this is a hold or a reporting gap,
+/// not travel, so the replay shows it as unsupported rather than as slow movement.
+const REPLAY_MAX_LINK_S: i32 = 20 * 60;
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ReplayRoute {
+    pub id: String,
+    pub label: String,
+    pub long_name: String,
+    pub color: String,
+    pub text_color: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ReplayPattern {
+    /// Index into [`ReplayMeta::routes`].
+    pub route: u32,
+    pub dir: u8,
+    pub headsign: String,
+    pub length_m: f32,
+    /// `[lon, lat]` from the first passenger stop to the last, where `s` runs from 0 to `length_m`.
+    pub path: Vec<[f32; 2]>,
+    /// Indexes into [`ReplayMeta::stops`], one per pattern stop.
+    pub stops: Vec<u32>,
+    pub stop_s: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ReplayStop {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ReplayTrip {
+    pub trip_id: String,
+    pub vehicle: String,
+    /// Index into [`ReplayMeta::patterns`].
+    pub pattern: u32,
+    pub sched_start: i32,
+    pub sched_end: i32,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ReplayMeta {
+    pub date: String,
+    pub trips_scheduled: u32,
+    pub routes: Vec<ReplayRoute>,
+    pub patterns: Vec<ReplayPattern>,
+    pub stops: Vec<ReplayStop>,
+    pub trips: Vec<ReplayTrip>,
+}
+
+/// Every trip's stop passes, in columns. Trip `i` owns `offsets[i]..offsets[i + 1]`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReplayEvents {
+    pub offsets: Vec<u32>,
+    /// The pattern stop each pass belongs to.
+    pub stop: Vec<u16>,
+    /// Seconds from the service origin.
+    pub observed: Vec<i32>,
+    pub scheduled: Vec<i32>,
+    /// Meters along the trip's pattern from its first passenger stop.
+    pub s: Vec<f32>,
+    /// 1 when nothing observed supports the movement from the previous pass: a
+    /// reporting gap, a section break, or a hold longer than [`REPLAY_MAX_LINK_S`].
+    pub gap: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Replay {
+    pub meta: ReplayMeta,
+    pub events: ReplayEvents,
+}
+
+/// Every observed trip on one service day, as the stop passes it was measured by,
+/// for animating vehicles along their route lines. Passes run in route order and
+/// never back in time, so a vehicle's position is a plain interpolation between
+/// them. Trips with fewer than two passes have nothing to replay and are left out.
+pub fn replay(library: &Library, date: u32) -> Option<Replay> {
+    let day = library.days.get(&date)?;
+    let events = library.events.get(&date)?;
+
+    let mut by_trip: FxHashMap<u32, Vec<&cube::StopEvent>> = FxHashMap::default();
+    for event in events {
+        by_trip.entry(event.trip).or_default().push(event);
+    }
+
+    struct Kept {
+        trip: u32,
+        start: i32,
+        passes: Vec<(u16, i32, i32, f32, u8)>,
+    }
+    let mut kept: Vec<Kept> = Vec::with_capacity(by_trip.len());
+    for (trip_row, mut passes) in by_trip {
+        let Some(trip) = day.trips.get(trip_row as usize) else {
+            continue;
+        };
+        let Some(pattern) = library.patterns.get(trip.pattern as usize) else {
+            continue;
+        };
+        if pattern.path.len() < 2 || pattern.length_m <= 0.0 {
+            continue;
+        }
+        passes.sort_by_key(|event| event.stop_index);
+        let mut list: Vec<(u16, i32, i32, f32, u8)> = Vec::with_capacity(passes.len());
+        let mut last_section = None;
+        for event in passes {
+            let Some(&s) = pattern.stop_s.get(usize::from(event.stop_index)) else {
+                continue;
+            };
+            // A pass that would run the vehicle backward in time or along the line is
+            // GPS noise at a stop, and the replay keeps the earlier evidence.
+            if let Some(&(_, observed, _, previous_s, _)) = list.last()
+                && (event.observed < observed || s < previous_s)
+            {
+                continue;
+            }
+            let gap = match (list.last(), last_section) {
+                (Some(&(_, observed, ..)), Some(section)) => u8::from(
+                    section != event.section || event.observed - observed > REPLAY_MAX_LINK_S,
+                ),
+                _ => 0,
+            };
+            last_section = Some(event.section);
+            list.push((event.stop_index, event.observed, event.scheduled, s, gap));
+        }
+        if list.len() < 2 {
+            continue;
+        }
+        kept.push(Kept {
+            trip: trip_row,
+            start: list[0].1,
+            passes: list,
+        });
+    }
+    kept.sort_by_key(|trip| (trip.start, trip.trip));
+
+    let mut routes: Vec<ReplayRoute> = Vec::new();
+    let mut route_index: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut stops: Vec<ReplayStop> = Vec::new();
+    let mut stop_index: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut patterns: Vec<ReplayPattern> = Vec::new();
+    let mut pattern_index: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut trips: Vec<ReplayTrip> = Vec::with_capacity(kept.len());
+    let mut columns = ReplayEvents {
+        offsets: vec![0],
+        ..ReplayEvents::default()
+    };
+
+    for item in &kept {
+        let trip = &day.trips[item.trip as usize];
+        let pattern_id = match pattern_index.get(&trip.pattern) {
+            Some(&index) => index,
+            None => {
+                let pattern = &library.patterns[trip.pattern as usize];
+                let route = *route_index.entry(pattern.route).or_insert_with(|| {
+                    let meta = &library.routes[pattern.route as usize];
+                    routes.push(ReplayRoute {
+                        id: meta.id.clone(),
+                        label: meta.label().to_owned(),
+                        long_name: meta.long_name.clone(),
+                        color: meta.color.clone(),
+                        text_color: meta.text_color.clone(),
+                    });
+                    (routes.len() - 1) as u32
+                });
+                let pattern_stops = pattern
+                    .stops
+                    .iter()
+                    .map(|&stop| {
+                        *stop_index.entry(stop).or_insert_with(|| {
+                            let meta = &library.stops[stop as usize];
+                            stops.push(ReplayStop {
+                                name: meta.name.clone(),
+                                lat: meta.lat,
+                                lon: meta.lon,
+                            });
+                            (stops.len() - 1) as u32
+                        })
+                    })
+                    .collect();
+                patterns.push(ReplayPattern {
+                    route,
+                    dir: pattern.dir,
+                    headsign: pattern.headsign.clone(),
+                    length_m: pattern.length_m,
+                    path: pattern.path.clone(),
+                    stops: pattern_stops,
+                    stop_s: pattern.stop_s.clone(),
+                });
+                let index = (patterns.len() - 1) as u32;
+                pattern_index.insert(trip.pattern, index);
+                index
+            }
+        };
+        trips.push(ReplayTrip {
+            trip_id: trip.trip_id.clone(),
+            vehicle: trip.vehicle.clone(),
+            pattern: pattern_id,
+            sched_start: trip.sched_start,
+            sched_end: trip.sched_end,
+        });
+        for &(stop, observed, scheduled, s, gap) in &item.passes {
+            columns.stop.push(stop);
+            columns.observed.push(observed);
+            columns.scheduled.push(scheduled);
+            columns.s.push(s);
+            columns.gap.push(gap);
+        }
+        columns.offsets.push(columns.stop.len() as u32);
+    }
+
+    Some(Replay {
+        meta: ReplayMeta {
+            date: ServiceDate(date).to_string(),
+            trips_scheduled: day.quality.trips_scheduled,
+            routes,
+            patterns,
+            stops,
+            trips,
+        },
+        events: columns,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Stops
 // ---------------------------------------------------------------------------
 
@@ -2573,6 +2804,51 @@ mod tests {
         );
         let lateness = first.observed[0].0 - first.scheduled[0].0;
         assert!((lateness - 120).abs() < 30, "{lateness}");
+    }
+
+    #[test]
+    fn replay_lists_each_trip_s_passes_in_route_order_and_never_back_in_time() {
+        let mut library = Library::default();
+        analysed_day(
+            &mut library,
+            THURSDAY,
+            &[("T0", 7 * 3600, 120, 1200), ("T1", 7 * 3600 + 600, 0, 1200)],
+        );
+        let result = replay(&library, THURSDAY).unwrap();
+        let meta = &result.meta;
+        assert_eq!(meta.trips.len(), 2);
+        assert_eq!(meta.routes.len(), 1);
+        assert_eq!(meta.patterns.len(), 1);
+        // Trips run in the order they started.
+        assert_eq!(meta.trips[0].trip_id, "T0");
+        let events = &result.events;
+        assert_eq!(events.offsets.len(), 3);
+        assert_eq!(*events.offsets.last().unwrap() as usize, events.stop.len());
+        for trip in 0..2 {
+            let range = events.offsets[trip] as usize..events.offsets[trip + 1] as usize;
+            assert!(range.len() >= 2);
+            assert!(
+                events.observed[range.clone()]
+                    .windows(2)
+                    .all(|w| w[0] <= w[1])
+            );
+            assert!(events.s[range.clone()].windows(2).all(|w| w[0] <= w[1]));
+            assert_eq!(events.gap[range.start], 0);
+        }
+        // The first trip ran about two minutes late at its first stop.
+        let lateness = events.observed[0] - events.scheduled[0];
+        assert!((lateness - 120).abs() < 30, "{lateness}");
+        let pattern = &meta.patterns[0];
+        assert!(pattern.path.len() >= 2);
+        assert_eq!(pattern.stops.len(), pattern.stop_s.len());
+        assert!(
+            pattern
+                .stops
+                .iter()
+                .all(|&stop| (stop as usize) < meta.stops.len())
+        );
+        // A day that was never analysed has nothing to replay.
+        assert!(replay(&library, 20200101).is_none());
     }
 
     #[test]

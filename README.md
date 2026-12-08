@@ -16,9 +16,10 @@ Choose **Chicago Transit Authority · Bus** or **Chicago Transit Authority · Ra
 | --- | --- |
 | **Overview** | How fast is the system, how reliable is it, and when is it worst? Key figures, an hour-by-hour speed map, computed findings, four linked charts through the day, the slowest routes and a day-by-day check. |
 | **Speed map** | Where do vehicles crawl, and when? Average speed on every street for every hour, with a slider built on the network's own speed curve. Compare any hour against midday, filter to one route, select a street for its hourly profile, and download GeoJSON for GIS. |
+| **Replay** | What did the day actually look like? Every observed trip moves along its route at the times it passed each stop, colored by schedule status, speed or route, under a timeline of vehicles in service that doubles as the scrubber. Follow one vehicle to see where the schedule had it, how far behind it fell stop by stop, and the trips before and after it. Open any trip from a route's string-line chart. |
 | **Delay hotspots** | Where is the most time lost? Ranked stretches by vehicle hours lost per day against each street's own freest conditions, pooled across every route, on a map. This is the starting list for bus lanes and signal priority. |
 | **Routes** | Which routes need attention? A sortable scorecard with midday and peak speed on the same street segments, bootstrap intervals, on-time performance, excess wait, run time, the slowest half mile and an hourly sparkline, plus a route-by-hour heatmap. |
-| **Route detail** | What is going wrong on this route? Speed by distance and hour, a string-line (Marey) diagram of every trip against the schedule, run time distributions by hour, delay building along the route, headways against the schedule, and a stop table. |
+| **Route detail** | What is going wrong on this route? Speed by distance and hour, a string-line (Marey) diagram of every trip against the schedule (select a trip to replay it), run time distributions by hour, delay building along the route, headways against the schedule, and a stop table. |
 | **Reliability** | Is service on time and evenly spaced? An adjustable on-time window, on-time by hour, the deviation distribution, route rankings, bunching and gaps. |
 | **Stops** | Are stops too close together? Spacing distribution, spacing by route, a map of closely spaced stops, and time spent around each stop. This is the groundwork for stop consolidation. |
 | **Data & methods** | Can I trust this? Feed coverage by day and hour, the funnel from raw rows to measurements, the schedule versions used, every definition and threshold, the exact SQL, and a provenance download. |
@@ -33,6 +34,10 @@ Every table exports to CSV. Links carry the selection, and whoever opens one ana
   <tr>
     <td><img src="docs/images/string-line.png" alt="A string-line diagram of every trip on one route between 10 AM and 3 PM, with bunched vehicles in orange"></td>
     <td><img src="docs/images/routes.png" alt="The route scorecard, sorted slowest at peak first, with hourly sparklines and the slowest half mile on each route"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/replay-dark.png" alt="The replay in dark theme at 5:20 PM: every bus in Madison as a glowing dot with a fading trail, colored on time, early or late, above a timeline of vehicles in service through the day"></td>
+    <td><img src="docs/images/replay-trip.png" alt="Following one late bus in the replay: the bus at the center of the map and an orange band along the route to where the schedule had it, 13 minutes ahead, beside its deviation stop by stop"></td>
   </tr>
 </table>
 

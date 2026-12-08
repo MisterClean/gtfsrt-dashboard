@@ -13,7 +13,7 @@ import {
 import {EngineError, classifyError, isTransient, serializeError} from './errors';
 import {chooseMethod, usesSchedule, withMethod, type DayMethod} from './method.ts';
 import {withTripMatch} from './tripmatch';
-import type {AnalyzeRequest, AnalyzeResult, EngineEvent, Feed, FeedRef, ReadRecord, ScheduleRecord, TimingSpan} from './types';
+import type {AnalyzeRequest, AnalyzeResult, EngineEvent, Feed, FeedRef, ReadRecord, ReplayResult, ScheduleRecord, TimingSpan} from './types';
 
 /**
  * Below this share of matching trip IDs the feed and schedule don't belong together,
@@ -616,6 +616,22 @@ async function saveDay(run: Run, date: number, entry: Omit<DayEntry, 'savedAt'>,
   return run.wait(putEntry('dayIndex', key, {bytes: entry.cube.byteLength} satisfies DayIndexEntry));
 }
 
+/** The open feed's engine, with a day's stop events read back from the cache when they aren't in memory. */
+async function withEvents(date: number) {
+  const target = engine!;
+  const feed = currentFeed;
+  if (!target.hasEvents(date) && feed) {
+    const entry = await getEntry<EventsEntry>('events', dayKey(feed, date, Engine.metricVersion()));
+    // The feed may have changed while that was being read.
+    if (currentFeed !== feed || engine !== target) throw new Error('The agency changed while this chart was loading.');
+    if (entry) {
+      target.importEvents(date, entry.events);
+      rememberEvents(date);
+    }
+  }
+  return target;
+}
+
 function rememberEvents(date: number) {
   eventDatesInMemory = [...eventDatesInMemory.filter(d => d !== date), date];
   while (eventDatesInMemory.length > EVENT_DAYS_IN_MEMORY) {
@@ -1058,18 +1074,15 @@ const methods: Record<string, (...args: any[]) => unknown> = {
   hotspots: () => JSON.parse(engine!.hotspots()),
   routeDetail: (route: string) => JSON.parse(engine!.routeDetail(route)),
   async stringLine(route: string, dir: number, date: number) {
-    const target = engine!;
-    const feed = currentFeed;
-    if (!target.hasEvents(date) && feed) {
-      const entry = await getEntry<EventsEntry>('events', dayKey(feed, date, Engine.metricVersion()));
-      // The feed may have changed while that was being read.
-      if (currentFeed !== feed || engine !== target) throw new Error('The agency changed while this chart was loading.');
-      if (entry) {
-        target.importEvents(date, entry.events);
-        rememberEvents(date);
-      }
-    }
+    const target = await withEvents(date);
     return {available: target.hasEvents(date), line: JSON.parse(target.stringLine(route, dir, date))};
+  },
+  async replay(date: number): Promise<ReplayResult> {
+    const target = await withEvents(date);
+    const raw = target.replay(date);
+    if (!raw) return {available: target.hasEvents(date), data: null};
+    const {meta, ...events} = raw;
+    return {available: true, data: {...JSON.parse(meta), ...events}};
   },
   stops: () => JSON.parse(engine!.stops()),
   quality: () => withMethod(JSON.parse(engine!.quality()), dayMethods),

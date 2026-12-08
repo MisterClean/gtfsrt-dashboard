@@ -5,6 +5,7 @@
   const items: {view: View; label: string; icon: string}[] = [
     {view: 'overview', label: 'Overview', icon: 'M3 16.5V10m4.7 6.5V4m4.6 12.5V8m4.7 8.5v-5'},
     {view: 'map', label: 'Speed map', icon: 'M7 3.5L3 5.5v11l4-2 6 2 4-2v-11l-4 2-6-2zM7 3.5v11M13 5.5v11'},
+    {view: 'replay', label: 'Replay', icon: 'M10 18a8 8 0 100-16 8 8 0 000 16zM8.25 6.75v6.5L13.5 10z'},
     {view: 'hotspots', label: 'Delay hotspots', icon: 'M10 17.5s5.5-5 5.5-9.5a5.5 5.5 0 10-11 0c0 4.5 5.5 9.5 5.5 9.5zM10 10a2 2 0 100-4 2 2 0 000 4z'},
     {view: 'routes', label: 'Routes', icon: 'M5 16.5a2 2 0 100-4 2 2 0 000 4zm0-4V7.5a3 3 0 013-3h4a3 3 0 010 6H8a3 3 0 000 6h4M15 18l2-2-2-2'},
     {view: 'reliability', label: 'Reliability', icon: 'M10 18a8 8 0 100-16 8 8 0 000 16zM10 5.5V10l3 2'},

@@ -254,6 +254,48 @@ export interface StringLine {
   trips: StringLineTrip[];
 }
 
+export interface ReplayRoute { id: string; label: string; long_name: string; color: string; text_color: string }
+export interface ReplayPattern {
+  /** Index into `routes`. */
+  route: number;
+  dir: number;
+  headsign: string;
+  length_m: number;
+  /** `[lon, lat]` from the first passenger stop, where `s` is 0, to the last, where it is `length_m`. */
+  path: [number, number][];
+  /** Indexes into `stops`, one per pattern stop. */
+  stops: number[];
+  stop_s: number[];
+}
+export interface ReplayStop { name: string; lat: number; lon: number }
+export interface ReplayTrip { trip_id: string; vehicle: string; pattern: number; sched_start: number; sched_end: number }
+
+/** One day's observed trips and their stop passes. Trip `i` owns passes `offsets[i]` to `offsets[i + 1]`. */
+export interface ReplayData {
+  date: string;
+  trips_scheduled: number;
+  routes: ReplayRoute[];
+  patterns: ReplayPattern[];
+  stops: ReplayStop[];
+  trips: ReplayTrip[];
+  offsets: Uint32Array;
+  /** The pattern stop of each pass. */
+  stop: Uint16Array;
+  /** Seconds from the service origin. */
+  observed: Int32Array;
+  scheduled: Int32Array;
+  /** Meters along the trip's pattern. */
+  s: Float32Array;
+  /** 1 when no observation supports the movement from the previous pass. */
+  gap: Uint8Array;
+}
+
+export interface ReplayResult {
+  /** Stop events exist on this device for the day. Without them there is nothing to replay. */
+  available: boolean;
+  data: ReplayData | null;
+}
+
 export interface StopRow {
   id: string;
   code: string;

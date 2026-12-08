@@ -71,6 +71,14 @@ export function clock(seconds: number) {
   return `${display % 12 === 0 ? 12 : display % 12}:${String(m).padStart(2, '0')}${suffix}`;
 }
 
+/** A clock time to the minute from seconds past the GTFS origin, such as `7:42 AM`. */
+export function clockTime(seconds: number) {
+  const whole = Math.floor(seconds / 60);
+  const h = (((Math.floor(whole / 60)) % 24) + 24) % 24;
+  const m = ((whole % 60) + 60) % 60;
+  return `${h % 12 === 0 ? 12 : h % 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+}
+
 export function length(meters: number | null | undefined, units: Units) {
   if (meters === null || meters === undefined) return DASH;
   return units === 'imperial' ? `${(meters / 1609.34).toFixed(meters < 1609 ? 2 : 1)} mi` : `${(meters / 1000).toFixed(meters < 1000 ? 2 : 1)} km`;

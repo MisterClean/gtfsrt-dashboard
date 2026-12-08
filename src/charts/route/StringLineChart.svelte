@@ -16,8 +16,10 @@
     /** Seconds from the service origin. `null` shows the whole day. */
     from?: number | null;
     to?: number | null;
+    /** Opens a trip in the replay, at the moment selected on its line. */
+    onpick?: (trip: StringLineTrip, time: number) => void;
   }
-  let {data, units, from = null, to = null}: Props = $props();
+  let {data, units, from = null, to = null, onpick}: Props = $props();
 
   let canvas = $state<HTMLCanvasElement>();
   let width = $state(900);
@@ -273,6 +275,7 @@
       if (scheduled !== undefined) rows.push({label: 'Against schedule', value: deviation(time - scheduled)});
     }
     if (trip.deviation_end_s !== null) rows.push({label: 'At last stop', value: deviation(trip.deviation_end_s)});
+    if (onpick) rows.push({note: py === undefined ? 'Press Enter to replay this trip on the map' : 'Select to replay this trip on the map'});
     return rows;
   }
 
@@ -284,6 +287,16 @@
     hovered = index;
     if (index === null) tooltip.hide();
     else tooltip.show(event, rowsFor(data.trips[index], py));
+  }
+
+  function pick(event: MouseEvent) {
+    if (!onpick) return;
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const px = event.clientX - box.left;
+    const index = px >= margin.left ? nearestTrip(px, event.clientY - box.top) : null;
+    if (index === null) return;
+    tooltip.hide();
+    onpick(data.trips[index], Math.round(t0 + ((px - margin.left) / (width - margin.left - margin.right)) * (t1 - t0)));
   }
 
   function leave() {
@@ -299,7 +312,12 @@
     else if (event.key === 'ArrowLeft') next = hovered === null ? count - 1 : Math.max(0, hovered - 1);
     else if (event.key === 'Home') next = 0;
     else if (event.key === 'End') next = count - 1;
-    else return;
+    else if (event.key === 'Enter' && hovered !== null && onpick) {
+      const trip = data.trips[hovered];
+      tooltip.hide();
+      onpick(trip, trip.observed[0]?.[0] ?? trip.scheduled[0]?.[0] ?? t0);
+      return;
+    } else return;
     event.preventDefault();
     hovered = next;
     if (next !== null) tooltip.showFor(event.currentTarget as Element, rowsFor(data.trips[next]));
@@ -313,8 +331,10 @@
     role="img"
     aria-label="String-line chart of {data.trips.length} trips on {data.date}. Use the left and right arrow keys to step through trips."
     tabindex="0"
+    class:pickable={Boolean(onpick) && hovered !== null}
     onpointermove={move}
     onpointerleave={leave}
+    onclick={pick}
     onblur={leave}
     onkeydown={key}
   >
@@ -330,6 +350,7 @@
 <style>
   .line-chart { min-width: 0; width: 100%; }
   .surface { cursor: crosshair; }
+  .surface.pickable { cursor: pointer; }
   canvas { display: block; }
   .thick { height: 3px; }
 </style>
