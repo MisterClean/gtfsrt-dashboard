@@ -9,13 +9,13 @@ import type {
 } from '../engine/types';
 import {decodeDates, encodeDates, lastDays} from './dates';
 import {slowestHour} from './findings';
-import {dateNumber, plural, type Units} from './format.ts';
+import {dateNumber, isoDate, plural, type Units} from './format.ts';
 import {parseHealthFile, staleness, type FeedHealth} from './health.ts';
 import {datesWhere, dayOf, inFlight, isPending, markSaved, queueDays, reduceDays, releaseDays, settleDays, type Days, type Outcome} from './days.ts';
 import {IDLE, checkStall, endRun, failRun, runEvent, selectionChanged, startRun, type RunState} from './run.ts';
 import {bootFailed, isBooting, type Boot, type BootStep} from './startup.ts';
 
-export type View = 'overview' | 'map' | 'routes' | 'route' | 'reliability' | 'stops' | 'hotspots' | 'data';
+export type View = 'overview' | 'map' | 'replay' | 'routes' | 'route' | 'reliability' | 'stops' | 'hotspots' | 'data';
 
 // Keep the original key so saved preferences survive the rename.
 const STORAGE_KEY = 'transit-notebook-preferences';
@@ -63,6 +63,10 @@ class AppState {
   mapHour = $state(17);
   /** The visitor picked an hour, or a link did. Until then the map opens on the slowest one. */
   private hourChosen = false;
+  /** The replay's day, followed trip and moment, from a link or another report. Null lets the replay choose. */
+  replayDate = $state<number | null>(null);
+  replayTrip = $state<string | null>(null);
+  replayTime = $state<number | null>(null);
   /** The method section a report link asked for, opened once the page is there. */
   methodTopic = $state<MethodTopic | null>(null);
 
@@ -254,7 +258,12 @@ class AppState {
   private readUrl(params: URLSearchParams) {
     const feed = this.findFeed(params.get('feed'));
     const view = params.get('view') as View | null;
-    if (view && ['overview', 'map', 'routes', 'route', 'reliability', 'stops', 'hotspots', 'data'].includes(view)) this.view = view;
+    if (view && ['overview', 'map', 'replay', 'routes', 'route', 'reliability', 'stops', 'hotspots', 'data'].includes(view)) this.view = view;
+    const day = params.get('day');
+    this.replayDate = day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? dateNumber(day) : null;
+    this.replayTrip = params.get('trip');
+    const at = Number(params.get('at'));
+    this.replayTime = params.has('at') && Number.isInteger(at) && at >= 0 && at < 48 * 3600 ? at : null;
     this.routeId = params.get('route');
     if (this.view === 'route' && !this.routeId) this.view = 'routes';
     const hour = Number(params.get('hour'));
@@ -275,6 +284,11 @@ class AppState {
     if (this.routeId && this.view === 'route') url.searchParams.set('route', this.routeId);
     if (this.mode !== 'All') url.searchParams.set('mode', this.mode);
     if (this.view === 'map') url.searchParams.set('hour', String(this.mapHour));
+    if (this.view === 'replay') {
+      if (this.replayDate) url.searchParams.set('day', isoDate(this.replayDate));
+      if (this.replayTrip) url.searchParams.set('trip', this.replayTrip);
+      if (this.replayTime !== null) url.searchParams.set('at', String(Math.round(this.replayTime)));
+    }
     history.replaceState(null, '', url);
   }
 
@@ -544,6 +558,14 @@ class AppState {
   setMapHour(hour: number) {
     this.mapHour = hour;
     this.hourChosen = true;
+  }
+
+  /** Opens the replay following one trip, from its first stop pass unless a moment is given. */
+  watchTrip(date: number, tripId: string, time?: number) {
+    this.replayDate = date;
+    this.replayTrip = tripId;
+    this.replayTime = time ?? null;
+    this.go('replay');
   }
 
   showMethod(topic: MethodTopic) {
